@@ -15,7 +15,14 @@ from app.core.database import get_session_local, init_engine
 from app.core.deps import get_db
 from app.core.logging import configure_logging
 from app.core.seed import seed_database
+from app.routers import holidays
 from app.routers.admin.router import router as admin_router
+from app.routers.attendance import (
+    router as attendance_router,
+)
+from app.routers.attendance import (
+    student_router as attendance_student_router,
+)
 from app.routers.auth.router import router as auth_router
 from app.routers.categories import router as categories_router
 from app.routers.chat.router import router as chat_router
@@ -23,8 +30,14 @@ from app.routers.citations.router import router as citations_router
 from app.routers.class_config import router as class_config_router
 from app.routers.content_gaps import router as content_gaps_router
 from app.routers.documents import router as documents_router
+from app.routers.handover import router as handover_router
 from app.routers.history import router as history_router
+from app.routers.question_bank import router as question_bank_router
 from app.routers.quizzes import router as quizzes_router
+from app.routers.quizzes import student_router as student_quizzes_router
+from app.routers.quizzes.results import router as quiz_results_router
+from app.routers.quizzes.student_results import router as student_quiz_results_router
+from app.routers.skills import router as skills_router
 from app.routers.student.router import router as student_router
 from app.routers.tickets import router as tickets_router
 from app.services import reranker_service
@@ -76,6 +89,8 @@ def _expire_tickets_once() -> int:
 
     session_local = get_session_local(settings.database_url)
     with session_local() as db:
+        from app.services.leave_service import activate_approved_leaves
+        activate_approved_leaves(db)
         return expire_open_tickets(db)
 
 
@@ -114,6 +129,7 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
+    expose_headers=["*"],
 )
 
 # Per-Epic routers land here as sprints progress.
@@ -127,8 +143,16 @@ app.include_router(student_router)
 app.include_router(citations_router)
 app.include_router(tickets_router)
 app.include_router(quizzes_router)
+app.include_router(quiz_results_router)
+app.include_router(student_quiz_results_router)
+app.include_router(student_quizzes_router)
+app.include_router(skills_router)
+app.include_router(question_bank_router)
 app.include_router(categories_router)
 app.include_router(content_gaps_router)
+app.include_router(attendance_router)
+app.include_router(attendance_student_router)
+app.include_router(handover_router)
 
 
 
@@ -143,3 +167,6 @@ def health_check(db: Session = Depends(get_db)):
     """
 
     return build_health(db, settings, live_llm=False)
+
+
+app.include_router(holidays.router, prefix="/api")

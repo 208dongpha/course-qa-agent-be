@@ -3,18 +3,33 @@
 from __future__ import annotations
 
 import uuid
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 QuizStatus = Literal["DRAFT", "PUBLISHED", "ARCHIVED"]
 QuestionType = Literal["SINGLE_CHOICE", "MULTIPLE_CHOICE", "FILL_IN_BLANK"]
-BloomLevel = Literal["REMEMBER", "UNDERSTAND", "APPLY"]
+BloomLevel = Literal[
+    "REMEMBER",
+    "UNDERSTAND",
+    "APPLY",
+    "NOVICE",
+    "BEGINNER",
+    "COMPETENT",
+    "PROFICIENT",
+    "MASTER",
+]
 AttemptStatus = Literal["IN_PROGRESS", "SUBMITTED", "EXPIRED"]
 OptionLabel = Literal["A", "B", "C", "D", "E", "F"]
+QuizAvailability = Literal["UPCOMING", "OPEN", "CLOSED", "EXHAUSTED"]
 
 VALID_OPTION_LABELS = ("A", "B", "C", "D", "E", "F")
+
+
+def _as_utc(value: datetime) -> datetime:
+    """Return an aware UTC datetime; SQLite hands back naive values."""
+    return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
 
 
 # ---------------------------------------------------------------------------
@@ -146,7 +161,14 @@ class QuizQuestionTeacherRead(QuizQuestionBase):
     id: uuid.UUID
     explanation: str | None = None
     grading_config: dict[str, Any] | None = None
+    confidence: float | None = None
+    validation_flags: list[str] = Field(default_factory=list)
     options: list[QuizOptionTeacherRead] = Field(default_factory=list)
+
+    @field_validator("validation_flags", mode="before")
+    @classmethod
+    def default_validation_flags(cls, value: Any) -> Any:
+        return value or []
 
 
 class QuizQuestionStudentExamRead(BaseModel):
@@ -190,6 +212,12 @@ class QuizBase(BaseModel):
     description: str | None = None
     time_limit_minutes: int | None = Field(default=None, gt=0)
     passing_score: float | None = Field(default=None, ge=0)
+    passing_percentage: float = Field(default=50.0, ge=0, le=100)
+    # AI-153: NULL window bounds mean "no bound"; NULL max_attempts is unlimited.
+    opens_at: datetime | None = None
+    closes_at: datetime | None = None
+    max_attempts: int | None = Field(default=1, gt=0)
+    show_solutions_after_submission: bool = True
     status: QuizStatus = "DRAFT"
 
     @field_validator("title")
@@ -199,6 +227,16 @@ class QuizBase(BaseModel):
         if not s:
             raise ValueError("Quiz title must not be empty.")
         return s
+
+    @model_validator(mode="after")
+    def validate_window(self) -> QuizBase:
+        if (
+            self.opens_at is not None
+            and self.closes_at is not None
+            and _as_utc(self.opens_at) >= _as_utc(self.closes_at)
+        ):
+            raise ValueError("opens_at must be earlier than closes_at.")
+        return self
 
 
 class QuizCreate(QuizBase):
@@ -217,6 +255,10 @@ class QuizUpdate(BaseModel):
     description: str | None = None
     time_limit_minutes: int | None = Field(default=None, gt=0)
     passing_score: float | None = Field(default=None, ge=0)
+    passing_percentage: float | None = Field(default=None, ge=0, le=100)
+    opens_at: datetime | None = None
+    closes_at: datetime | None = None
+    max_attempts: int | None = Field(default=None, gt=0)
 
     @field_validator("title")
     @classmethod
@@ -227,6 +269,16 @@ class QuizUpdate(BaseModel):
         if not s:
             raise ValueError("Quiz title must not be empty.")
         return s
+
+    @model_validator(mode="after")
+    def validate_window(self) -> QuizUpdate:
+        if (
+            self.opens_at is not None
+            and self.closes_at is not None
+            and _as_utc(self.opens_at) >= _as_utc(self.closes_at)
+        ):
+            raise ValueError("opens_at must be earlier than closes_at.")
+        return self
 
 
 class QuizTeacherRead(QuizBase):
@@ -274,6 +326,10 @@ class QuizSummaryRead(BaseModel):
     title: str
     description: str | None = None
     status: QuizStatus
+    time_limit_minutes: int | None = None
+    opens_at: datetime | None = None
+    closes_at: datetime | None = None
+    max_attempts: int | None = None
     question_count: int = 0
     created_at: datetime
     updated_at: datetime
@@ -287,6 +343,9 @@ class QuizStudentExamRead(BaseModel):
     title: str
     description: str | None = None
     time_limit_minutes: int | None = None
+    opens_at: datetime | None = None
+    closes_at: datetime | None = None
+    max_attempts: int | None = None
     questions: list[QuizQuestionStudentExamRead] = Field(default_factory=list)
 
 
@@ -299,6 +358,7 @@ class QuizStudentResultRead(BaseModel):
     description: str | None = None
     time_limit_minutes: int | None = None
     passing_score: float | None = None
+    passing_percentage: float | None = None
     questions: list[QuizQuestionStudentResultRead] = Field(default_factory=list)
 
 
@@ -311,6 +371,7 @@ class StudentAnswerSubmit(BaseModel):
     question_id: uuid.UUID
     selected_option_labels: list[OptionLabel] | None = None
     text_answer: str | None = None
+    is_marked_for_review: bool = False
 
     @field_validator("selected_option_labels")
     @classmethod
@@ -339,6 +400,7 @@ class QuizAnswerRead(BaseModel):
     question_id: uuid.UUID
     selected_option_labels: list[str] | None = None
     text_answer: str | None = None
+    is_marked_for_review: bool = False
     score_awarded: float | None = None
     breakdown: dict[str, Any] | None = None
 
@@ -355,3 +417,356 @@ class QuizAttemptRead(BaseModel):
     total_score: float | None = None
     is_passed: bool | None = None
     answers: list[QuizAnswerRead] = Field(default_factory=list)
+
+
+# ---------------------------------------------------------------------------
+# Results & statistics (AI-154)
+# ---------------------------------------------------------------------------
+
+
+class QuizStudentListRead(BaseModel):
+    """One published quiz in a student's class quiz list.
+
+    The attempt summary is scoped to the requesting student, so the list can
+    show "not started" / "in progress" / their official score without leaking
+    class-wide results.
+    """
+
+    id: uuid.UUID
+    class_id: uuid.UUID
+    title: str
+    description: str | None = None
+    question_count: int = 0
+    total_points: float = 0.0
+    time_limit_minutes: int | None = None
+    passing_score: float | None = None
+    passing_percentage: float | None = None
+    attempt_count: int = 0
+    submitted_count: int = 0
+    has_in_progress: bool = False
+    official_attempt_id: uuid.UUID | None = None
+    official_score: float | None = None
+    official_max_score: float | None = None
+    official_percentage: float | None = None
+    official_is_passed: bool | None = None
+    official_submitted_at: datetime | None = None
+
+
+class QuizAttemptHistoryRead(BaseModel):
+    """One row in a student's attempt history for a quiz."""
+
+    id: uuid.UUID
+    quiz_id: uuid.UUID
+    status: AttemptStatus
+    started_at: datetime
+    submitted_at: datetime | None = None
+    graded_at: datetime | None = None
+    total_score: float | None = None
+    max_score: float | None = None
+    passing_score: float | None = None
+    passing_percentage: float | None = None
+    percentage: float | None = None
+    is_passed: bool | None = None
+    official: bool = False
+
+
+class QuizAnswerResultRead(BaseModel):
+    """A student's own answer in a submitted attempt."""
+
+    question_id: uuid.UUID
+    selected_option_labels: list[str] | None = None
+    text_answer: str | None = None
+    score_awarded: float | None = None
+    is_correct: bool | None = None
+
+
+class QuizQuestionResultRead(BaseModel):
+    """Question, correct answer, and student answer shown after submission."""
+
+    id: uuid.UUID
+    question_type: QuestionType
+    question: str
+    points: float
+    order_index: int
+    explanation: str | None = None
+    options: list[QuizOptionStudentResultRead] = Field(default_factory=list)
+    correct_option_labels: list[str] = Field(default_factory=list)
+    accepted_text_answers: list[str] = Field(default_factory=list)
+    answer: QuizAnswerResultRead | None = None
+
+
+class QuizAttemptResultRead(BaseModel):
+    """Full student result for one graded attempt."""
+
+    id: uuid.UUID
+    quiz_id: uuid.UUID
+    quiz_title: str
+    student_id: uuid.UUID
+    status: AttemptStatus
+    started_at: datetime
+    submitted_at: datetime | None = None
+    graded_at: datetime | None = None
+    total_score: float | None = None
+    max_score: float | None = None
+    passing_score: float | None = None
+    passing_percentage: float | None = None
+    percentage: float | None = None
+    is_passed: bool | None = None
+    official: bool = False
+    show_explanations: bool = False
+    questions: list[QuizQuestionResultRead] = Field(default_factory=list)
+
+
+class QuizSubmissionRead(BaseModel):
+    """One submitted attempt in the teacher's submissions table."""
+
+    attempt_id: uuid.UUID
+    student_id: uuid.UUID
+    student_name: str
+    student_code: str | None = None
+    student_email: str
+    status: AttemptStatus
+    submitted_at: datetime | None = None
+    graded_at: datetime | None = None
+    total_score: float | None = None
+    max_score: float | None = None
+    passing_percentage: float | None = None
+    percentage: float | None = None
+    is_passed: bool | None = None
+    official: bool = False
+
+
+class ScoreBandRead(BaseModel):
+    band: str
+    count: int
+
+
+class QuizQuestionStatisticRead(BaseModel):
+    question_id: uuid.UUID
+    order_index: int
+    question_type: QuestionType
+    question: str
+    points: float
+    answered_count: int
+    average_score: float
+    full_correct_rate: float
+
+
+class QuizStatisticsRead(BaseModel):
+    """Class statistics computed from one official attempt per student."""
+
+    quiz_id: uuid.UUID
+    quiz_title: str
+    submitted_count: int
+    max_score: float
+    passing_percentage: float | None = None
+    average_score: float | None = None
+    average_percentage: float | None = None
+    pass_rate: float | None = None
+    score_bands: list[ScoreBandRead] = Field(default_factory=list)
+    per_question: list[QuizQuestionStatisticRead] = Field(default_factory=list)
+
+
+# ---------------------------------------------------------------------------
+# Student delivery (AI-153)
+# ---------------------------------------------------------------------------
+
+
+class StudentQuizListItem(BaseModel):
+    """One published quiz as a student sees it, with availability and attempts."""
+
+    quiz_id: uuid.UUID
+    class_id: uuid.UUID
+    class_code: str
+    class_name: str
+    title: str
+    description: str | None = None
+    time_limit_minutes: int | None = None
+    opens_at: datetime | None = None
+    closes_at: datetime | None = None
+    max_attempts: int | None = None
+    attempts_used: int = 0
+    attempts_left: int | None = None
+    availability: QuizAvailability = "OPEN"
+    attempt_id: uuid.UUID | None = None
+    attempt_status: AttemptStatus | None = None
+    can_start: bool = False
+    total_score: float | None = None
+    max_score: float | None = None
+    percentage: float | None = None
+    passing_score: float | None = None
+    passing_percentage: float | None = None
+    is_passed: bool | None = None
+    official_attempt_id: uuid.UUID | None = None
+
+
+class StudentQuizListRead(BaseModel):
+    server_time: datetime
+    quizzes: list[StudentQuizListItem] = Field(default_factory=list)
+
+
+class StudentAnswerDraft(BaseModel):
+    """One autosaved answer; empty labels and text clear the draft answer."""
+
+    question_id: uuid.UUID
+    selected_option_labels: list[OptionLabel] | None = None
+    text_answer: str | None = None
+    is_marked_for_review: bool = False
+
+    @field_validator("selected_option_labels")
+    @classmethod
+    def clean_labels(cls, v: list[OptionLabel] | None) -> list[OptionLabel] | None:
+        if v is None:
+            return None
+        seen: set[str] = set()
+        cleaned: list[OptionLabel] = []
+        for label in v:
+            if label not in seen:
+                seen.add(label)
+                cleaned.append(label)
+        return cleaned
+
+    @field_validator("text_answer")
+    @classmethod
+    def clean_text(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        return v.strip() or None
+
+
+class StudentAnswersSave(BaseModel):
+    answers: list[StudentAnswerDraft] = Field(default_factory=list)
+
+
+class QuizTakeResultRead(BaseModel):
+    """Revealed only after submission (AC-05)."""
+
+    attempt_id: uuid.UUID
+    quiz_id: uuid.UUID
+    quiz_title: str
+    status: AttemptStatus
+    started_at: datetime
+    submitted_at: datetime | None = None
+    total_score: float
+    max_score: float
+    percentage: float
+    passing_score: float | None = None
+    passing_percentage: float = 50.0
+    is_passed: bool | None = None
+    show_solutions_after_submission: bool = True
+    questions: list[QuizQuestionStudentResultRead] = Field(default_factory=list)
+    answers: list[QuizAnswerRead] = Field(default_factory=list)
+    skill_radar: list[SkillMasteryRadarItem] = Field(default_factory=list)
+
+
+class QuizAttemptSessionRead(BaseModel):
+    """Active exam payload + saved drafts, or the result once finalized."""
+
+    attempt_id: uuid.UUID
+    quiz_id: uuid.UUID
+    quiz_title: str
+    quiz_description: str | None = None
+    time_limit_minutes: int | None = None
+    status: AttemptStatus
+    started_at: datetime
+    deadline_at: datetime | None = None
+    server_time: datetime
+    remaining_seconds: int | None = None
+    questions: list[QuizQuestionStudentExamRead] = Field(default_factory=list)
+    answers: list[QuizAnswerRead] = Field(default_factory=list)
+    total_points: float = 0.0
+    answered_count: int = 0
+    result: QuizTakeResultRead | None = None
+
+
+# ---------------------------------------------------------------------------
+# Skill Mastery Radar Report (AI-149 / AI-151 / AI-159)
+# ---------------------------------------------------------------------------
+
+
+class SkillMasteryLevelBreakdown(BaseModel):
+    count: int
+    earned: float
+    max: float
+    rate: float | None = None
+    passed: bool
+    threshold: int
+    status: str
+
+
+class SkillMasteryRadarItem(BaseModel):
+    skill_id: str
+    skill_code: str
+    skill_name: str
+    achieved_level: str
+    ceiling_level: str | None = None
+    percentage: float
+    is_blocked: bool = False
+    blocked_at: str | None = None
+    reason: str | None = None
+    foundation_gaps: list[str] = Field(default_factory=list)
+    breakdown: dict[str, SkillMasteryLevelBreakdown] = Field(default_factory=dict)
+
+
+# ---------------------------------------------------------------------------
+# Blueprint Quiz Generation (AI-149 / AI-151)
+# ---------------------------------------------------------------------------
+
+
+class BlueprintSkillCell(BaseModel):
+    skill_id: uuid.UUID
+    difficulty: BloomLevel
+    count: int = Field(default=3, ge=1)
+
+
+class QuizGenerateBlueprintRequest(BaseModel):
+    title: str = Field(min_length=1, max_length=255)
+    description: str | None = None
+    time_limit_minutes: int | None = Field(default=None, gt=0)
+    passing_score: float | None = Field(default=None, ge=0)
+    opens_at: datetime | None = None
+    closes_at: datetime | None = None
+    max_attempts: int | None = Field(default=1, gt=0)
+    target_skill_ids: list[uuid.UUID] = Field(min_length=1)
+    target_levels: list[BloomLevel] = Field(
+        default=["NOVICE", "BEGINNER", "COMPETENT", "PROFICIENT", "MASTER"]
+    )
+    questions_per_level: int = Field(default=3, ge=1, le=20)
+    custom_distribution: list[BlueprintSkillCell] | None = None
+    auto_generate_missing: bool = True
+    document_ids: list[uuid.UUID] = Field(default_factory=list)
+    shuffle_questions: bool = True
+    shuffle_options: bool = True
+    show_solutions_after_submission: bool = True
+
+    @field_validator("title")
+    @classmethod
+    def clean_title(cls, v: str) -> str:
+        s = v.strip()
+        if not s:
+            raise ValueError("Quiz title must not be empty.")
+        return s
+
+    @model_validator(mode="after")
+    def validate_window(self) -> QuizGenerateBlueprintRequest:
+        if (
+            self.opens_at is not None
+            and self.closes_at is not None
+            and _as_utc(self.opens_at) >= _as_utc(self.closes_at)
+        ):
+            raise ValueError("opens_at must be earlier than closes_at.")
+        return self
+
+
+class BlueprintCellAvailability(BaseModel):
+    skill_id: uuid.UUID
+    skill_code: str
+    skill_name: str
+    difficulty: BloomLevel
+    available_in_bank: int
+
+
+class BlueprintAvailabilityResponse(BaseModel):
+    class_id: uuid.UUID
+    cells: list[BlueprintCellAvailability]
+    total_bank_questions: int

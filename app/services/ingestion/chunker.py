@@ -11,6 +11,7 @@ from langchain_core.documents import Document
 from langchain_text_splitters import MarkdownHeaderTextSplitter, RecursiveCharacterTextSplitter
 
 from app.config.config import get_settings
+from app.services.section_path import clean_section_path, is_corrupted_section_segment
 
 __all__ = ["build_chunk_context", "markdown_chunker", "recursive_chunker"]
 
@@ -45,7 +46,9 @@ def _get_deepest_header(metadata: dict[str, Any], ordered_keys: list[str]) -> st
 
 def _build_section_path(metadata: dict[str, Any], ordered_keys: list[str]) -> str:
     """Build a hierarchical breadcrumb string from the shallowest to the deepest header."""
-    return " > ".join(metadata[k] for k in ordered_keys if metadata.get(k))
+    return clean_section_path(
+        " > ".join(metadata[k] for k in ordered_keys if metadata.get(k))
+    )
 
 
 def _inherit_headers(
@@ -62,7 +65,9 @@ def _inherit_headers(
     for key in ordered_keys:
         if key in metadata:
             overridden = True
-        elif not overridden and key in inherited:
+        elif not overridden and key in inherited and not is_corrupted_section_segment(
+            inherited[key]
+        ):
             metadata[key] = inherited[key]
 
 
@@ -157,6 +162,22 @@ def _split_into_sections(markdown: str) -> list[PageSection]:
     return sections
 
 
+def _is_ghost_or_toc_chunk(content: str) -> bool:
+    """Detect and discard table-of-contents dot-leader rows and bare headers without body."""
+    clean = content.strip()
+    if not clean:
+        return True
+    # Table of contents lines with dot leaders or Word bookmark errors
+    if re.search(r"\.{5,}|Bookmark not defined", clean, re.IGNORECASE):
+        return True
+    # Preserved code blocks
+    if "```" in clean or "~~~" in clean:
+        return False
+    # Drop chunks that are purely headers with no body text
+    body = re.sub(r"^#{1,6}\s+.*$", "", clean, flags=re.MULTILINE).strip()
+    return not body
+
+
 def _apply_locator(
     metadata: dict[str, Any],
     section: PageSection,
@@ -233,7 +254,7 @@ def markdown_chunker(
             _apply_locator(meta, section, ordered_keys, default_label)
 
             chunk.page_content = chunk.page_content.strip()
-            if chunk.page_content:
+            if chunk.page_content and not _is_ghost_or_toc_chunk(chunk.page_content):
                 output_chunks.append(chunk)
 
         if page_chunks:
@@ -361,6 +382,14 @@ def build_chunk_context(content: str, metadata: Mapping[str, Any]) -> str:
     """Add retrieval context without changing the source used for citations."""
     parts: list[str] = []
     section_path = metadata.get("section_path")
+    if not section_path:
+        headers = [
+            str(metadata.get(f"Header {i}"))
+            for i in range(1, 7)
+            if metadata.get(f"Header {i}")
+        ]
+        if headers:
+            section_path = " > ".join(headers)
     if section_path:
         parts.append(f"Section: {section_path}")
     table_header = metadata.get("table_header")
