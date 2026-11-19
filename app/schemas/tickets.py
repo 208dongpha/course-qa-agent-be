@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import uuid
 from datetime import datetime
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
@@ -65,8 +65,14 @@ class TicketRead(BaseModel):
     question: str
     original_question: str | None = None
     agent_answer: str | None = None
+    citations: list[dict[str, Any]] = Field(default_factory=list)
+    source_message_id: uuid.UUID | None = None
     status: TicketStatus
     created_at: datetime
+    escalated_to_id: uuid.UUID | None = None
+    escalated_at: datetime | None = None
+    escalated_to_name: str | None = None
+    student_seen_at: datetime | None = None
 
 
 class TicketThreadRead(TicketRead):
@@ -77,6 +83,7 @@ class TicketInboxItem(TicketRead):
     student_name: str
     class_name: str
     class_code: str
+    class_status: str = "ACTIVE"
     replies: list[TicketReplyRead] = Field(default_factory=list)
 
 
@@ -85,3 +92,21 @@ class TicketListResponse(BaseModel):
     total: int
     page: int
     page_size: int
+
+
+class TicketClassCounts(BaseModel):
+    """Open/completed totals for one class (AI-89 AC-03)."""
+
+    class_id: uuid.UUID
+    class_code: str
+    class_name: str
+    class_status: str = "ACTIVE"
+    open_count: int
+    completed_count: int
+    expired_count: int
+
+
+class TicketCountsResponse(BaseModel):
+    items: list[TicketClassCounts]
+    open_total: int
+    completed_total: int

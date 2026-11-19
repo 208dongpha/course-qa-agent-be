@@ -1,8 +1,8 @@
 """Tests for course relevance gate and document validation service."""
 
+import uuid
 from types import SimpleNamespace
 from unittest.mock import MagicMock
-import uuid
 
 from app.services import document_service, document_validation_service, ingestion_service
 from app.services.document_validation_service import (
@@ -168,6 +168,7 @@ def test_ingestion_service_rejects_irrelevant_document(monkeypatch, tmp_path):
         class_id=uuid.uuid4(),
         status="processing",
         file_name="english.pdf",
+        file_type="pdf",
         failure_reason=None,
     )
 
@@ -209,6 +210,7 @@ def test_ingestion_service_force_bypasses_relevance_check(monkeypatch, tmp_path)
         class_id=uuid.uuid4(),
         status="processing",
         file_name="english.pdf",
+        file_type="pdf",
         failure_reason=None,
     )
 
@@ -226,13 +228,14 @@ def test_ingestion_service_force_bypasses_relevance_check(monkeypatch, tmp_path)
     monkeypatch.setattr(ingestion_service, "_load_document", lambda _p: {"markdown": "English grammar rules"})
     validate_mock = MagicMock(return_value=(False, "Content focuses entirely on English grammar."))
     monkeypatch.setattr(document_validation_service, "validate_document_relevance", validate_mock)
-    monkeypatch.setattr(ingestion_service, "recursive_chunker", lambda text, **kwargs: ["chunk 1"])
+    monkeypatch.setattr(ingestion_service, "recursive_chunker", lambda text, **kwargs: [SimpleNamespace(page_content="chunk 1", metadata={})])
     monkeypatch.setattr(ingestion_service, "build_chunk_context", lambda text, chunks: ["ctx 1"])
     fake_embedding = MagicMock()
     fake_embedding.embed_chunks.return_value = [[0.1, 0.2]]
     monkeypatch.setattr(ingestion_service, "GeminiEmbedding", lambda **kwargs: fake_embedding)
-    monkeypatch.setattr(ingestion_service, "upload_document_chunks", MagicMock())
-    monkeypatch.setattr(document_service, "mark_document_indexed", MagicMock())
+    monkeypatch.setattr(ingestion_service, "QdrantStore", MagicMock())
+    monkeypatch.setattr(document_service, "purge_document_vectors", MagicMock())
+    monkeypatch.setattr(document_service, "supersede_older_versions", MagicMock())
 
     # When force=True, validate_document_relevance must NOT be called
     ingestion_service.process_document(db, record.id, force=True)
