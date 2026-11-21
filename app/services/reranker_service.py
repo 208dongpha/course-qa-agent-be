@@ -56,6 +56,16 @@ def _load_model() -> tuple[Any, Any, Any]:
         return _loaded_model
 
 
+def is_ready() -> bool:
+    """True once the Cross Encoder is loaded in this process.
+
+    Callers that must not pay a cold model load inside a request budget check
+    this first and degrade instead of blocking.
+    """
+
+    return _loaded_model is not None
+
+
 def warm_up() -> None:
     """Load the Cross Encoder ahead of the first request."""
     import sys
