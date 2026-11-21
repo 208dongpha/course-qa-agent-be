@@ -109,8 +109,30 @@ class Settings(BaseSettings):
     # against the question before it may reach the answer. Pages below it are
     # dropped and the drop is logged, so an off-topic result cannot become a
     # citation. Set WEB_RELEVANCE_THRESHOLD=0 to keep every fetched page.
+    # Measured on 24 real SerpApi results: 0.35 dropped 4 on-topic pages (17%)
+    # while catching no off-topic page; 0.10 keeps 21/24. The model scores
+    # lexical overlap, so a short question or a differently-worded title
+    # scores low even when the page answers it. See
+    # docs/design/ai-168-web-result-relevance-filter.md.
     web_relevance_threshold: float = Field(
-        default=0.35, validation_alias="WEB_RELEVANCE_THRESHOLD"
+        default=0.10, validation_alias="WEB_RELEVANCE_THRESHOLD"
+    )
+    # AI-168: the Cross Encoder cannot tell "con trỏ" (C++) from "con trỏ chuột"
+    # because it scores lexical overlap. A single LLM call judges every
+    # candidate page by meaning instead, and its verdict is authoritative.
+    # Set WEB_RELEVANCE_JUDGE_ENABLED=false to fall back to the Cross Encoder.
+    web_relevance_judge_enabled: bool = Field(
+        default=True, validation_alias="WEB_RELEVANCE_JUDGE_ENABLED"
+    )
+    web_relevance_judge_model: str = Field(
+        default="models/gemini-3.5-flash-lite",
+        validation_alias="WEB_RELEVANCE_JUDGE_MODEL",
+    )
+    web_relevance_judge_timeout_seconds: float = Field(
+        default=8.0,
+        ge=1.0,
+        le=30.0,
+        validation_alias="WEB_RELEVANCE_JUDGE_TIMEOUT_SECONDS",
     )
 
     llm_model: ClassVar[str] = "models/gemini-3.5-flash-lite"
