@@ -14,6 +14,10 @@ from app.services.ingestion.cleaner import _protect, _restore, _strip_emphasis
 
 _TOKEN_PATTERN = re.compile(r"\w+(?:\.\w+)*|[^\w\s]")
 
+# Neutral grey-blue: marks the passage without the glare a saturated yellow
+# produces on a white page, and keeps black body text readable underneath.
+HIGHLIGHT_COLOR: tuple[float, float, float] = (0.75, 0.82, 0.90)
+
 
 def _norm(word: str) -> str:
     return unicodedata.normalize("NFC", word).replace("\u00ad", "")
@@ -188,7 +192,7 @@ def highlight_pdf_with_page(
                 if rects:
                     page_rect_counts[p_num] = len(rects)
                     annotation = page.add_highlight_annot(quads=[rect.quad for rect in rects])
-                    annotation.set_colors(stroke=(1, 0.85, 0.2))
+                    annotation.set_colors(stroke=HIGHLIGHT_COLOR)
                     annotation.update()
         if page_rect_counts:
             forward_pages = [p for p in page_rect_counts if p >= page_number]
