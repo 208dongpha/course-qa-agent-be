@@ -166,8 +166,25 @@ def test_auto_code_matches_format(db_session):
     code = user_service.generate_student_code(db_session, "Tran Van A")
     assert user_service.STUDENT_CODE_RE.fullmatch(code), code
     assert code.startswith("TVA_")
-    # Second one is random, not the previous + 1.
-    assert user_service.generate_student_code(db_session, "Tran Van A").startswith("TVA_")
+
+
+def test_auto_code_increases_within_prefix(db_session):
+    codes = [
+        user_service.create_user(db_session, "Tran Van A", f"seq{i}@gmail.com", "student", None)[0].student_code
+        for i in range(1, 4)
+    ]
+    assert codes == ["TVA_0001", "TVA_0002", "TVA_0003"]
+
+
+def test_auto_code_starts_after_the_highest_existing(db_session):
+    user_service.create_user(
+        db_session, "Tran Van A", "hi@gmail.com", "student", None, student_code="TVA_0007"
+    )
+    user_service.create_user(db_session, "Tran Van A", "next@gmail.com", "student", None)
+    assert (
+        db_session.query(User).filter(User.email == "next@gmail.com").first().student_code
+        == "TVA_0008"
+    )
 
 
 def test_generated_codes_fit_column_for_long_names(db_session):
@@ -187,7 +204,7 @@ def test_generated_codes_require_a_name_with_letters(db_session):
         user_service.generate_student_code(db_session, "王小明")
 
 
-def test_auto_codes_are_random_and_unique_per_prefix(db_session):
+def test_auto_codes_are_unique_per_prefix(db_session):
     names = ["Tran Van A", "Tran Van Anh", "Tran Thi B", "Tran Van Binh"]
     for i, name in enumerate(names):
         user_service.create_user(db_session, name, f"a{i}@gmail.com", "student", None)
@@ -195,7 +212,7 @@ def test_auto_codes_are_random_and_unique_per_prefix(db_session):
 
     codes = {u.email: u.student_code for u in db_session.query(User).all()}
     assert all(user_service.STUDENT_CODE_RE.fullmatch(c) for c in codes.values())
-    # Each initials prefix keeps its own random namespace.
+    # Each initials prefix keeps its own sequence.
     assert {c.split("_")[0] for c in codes.values()} == {"TVA", "TTB", "TVB", "LB"}
     assert len(set(codes.values())) == len(codes), "MSSV must be unique"
     assert codes["b1@gmail.com"].startswith("LB_")
@@ -239,11 +256,9 @@ def test_staff_gets_staff_code_not_student_code(db_session):
 def test_generate_staff_code_matches_mssv_mechanism(db_session):
     first = user_service.generate_staff_code(db_session, "Tran Van A")
     second = user_service.generate_staff_code(db_session, "Tran Van A")
-    assert first.startswith("TVA_")
-    assert second.startswith("TVA_")
-    assert first != second
+    assert first == "TVA_0001"
+    assert second == "TVA_0001"
     assert user_service.STAFF_CODE_RE.fullmatch(first)
-    assert user_service.STAFF_CODE_RE.fullmatch(second)
 
 
 def test_staff_auto_code_is_unique(db_session):
