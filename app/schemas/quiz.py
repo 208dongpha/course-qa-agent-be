@@ -10,16 +10,35 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 QuizStatus = Literal["DRAFT", "PUBLISHED", "ARCHIVED"]
 QuestionType = Literal["SINGLE_CHOICE", "MULTIPLE_CHOICE", "FILL_IN_BLANK"]
-BloomLevel = Literal[
+SkillLevel = Literal[
     "REMEMBER",
     "UNDERSTAND",
     "APPLY",
+    "ANALYZE",
+    "NO_EXPERIENCE",
+    "BASIC",
+    "INTERMEDIATE",
+    "ADVANCED",
+    "EXPERT",
     "NOVICE",
     "BEGINNER",
     "COMPETENT",
     "PROFICIENT",
     "MASTER",
 ]
+BloomLevel = SkillLevel
+
+LEVEL_NORMALIZATION = {
+    "REMEMBER": "REMEMBER",
+    "UNDERSTAND": "UNDERSTAND",
+    "APPLY": "APPLY",
+    "ANALYZE": "ANALYZE",
+    "NOVICE": "NO_EXPERIENCE",
+    "BEGINNER": "BASIC",
+    "COMPETENT": "INTERMEDIATE",
+    "PROFICIENT": "ADVANCED",
+    "MASTER": "EXPERT",
+}
 AttemptStatus = Literal["IN_PROGRESS", "SUBMITTED", "EXPIRED"]
 OptionLabel = Literal["A", "B", "C", "D", "E", "F"]
 QuizAvailability = Literal["UPCOMING", "OPEN", "CLOSED", "EXHAUSTED"]
@@ -91,10 +110,17 @@ class QuizQuestionBase(BaseModel):
     question_type: QuestionType
     question: str = Field(min_length=1)
     points: float = Field(default=1.0, gt=0)
-    difficulty: BloomLevel = "REMEMBER"
+    difficulty: SkillLevel = "NO_EXPERIENCE"
     order_index: int = 0
     rubric: str | None = None
     source_reference: str | None = None
+
+    @field_validator("difficulty", mode="before")
+    @classmethod
+    def normalize_difficulty(cls, v: Any) -> str:
+        if isinstance(v, str):
+            return LEVEL_NORMALIZATION.get(v.upper(), v.upper())
+        return v
 
     @field_validator("question")
     @classmethod

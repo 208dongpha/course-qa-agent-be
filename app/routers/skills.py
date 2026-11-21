@@ -35,19 +35,19 @@ from app.services import course_service, user_service
 from app.services.skill_taxonomy_service import normalize_skill_code
 
 DEFAULT_THRESHOLDS = {
-    "NOVICE": 80,
-    "BEGINNER": 75,
-    "COMPETENT": 70,
-    "PROFICIENT": 65,
-    "MASTER": 60,
+    "NO_EXPERIENCE": 80,
+    "BASIC": 75,
+    "INTERMEDIATE": 70,
+    "ADVANCED": 65,
+    "EXPERT": 60,
 }
 
 DEFAULT_RUBRIC_DESCRIPTIONS = {
-    "NOVICE": "The individual with no experience or no understanding to perform the task.",
-    "BEGINNER": "Understands the foundational purpose and basic use cases of the skill. Possesses basic theoretical knowledge of core principles and can perform very simple, guided tasks using standard templates, but requires significant guidance for customization.",
-    "COMPETENT": "Demonstrates a working understanding of core concepts and functionalities. Able to independently apply core mechanisms to build standard workflows and resolve common implementation issues with occasional assistance on complex configurations.",
-    "PROFICIENT": "Exhibits strong proficiency in designing and building complex workflows and pipelines tailored to specific requirements. Capable of developing custom components, optimizing execution performance, and providing guidance and mentorship on best practices.",
-    "MASTER": "Mastery of the skill with near-flawless execution. Considered an authoritative expert, establishing architectural standards, creating innovative production-grade solutions, and actively contributing to community or organizational thought leadership.",
+    "NO_EXPERIENCE": "The individual with no experience or no understanding to perform the task.",
+    "BASIC": "Understands the foundational purpose and basic use cases of the skill. Possesses basic theoretical knowledge of core principles and can perform very simple, guided tasks using standard templates, but requires significant guidance for customization.",
+    "INTERMEDIATE": "Demonstrates a working understanding of core concepts and functionalities. Able to independently apply core mechanisms to build standard workflows and resolve common implementation issues with occasional assistance on complex configurations.",
+    "ADVANCED": "Exhibits strong proficiency in designing and building complex workflows and pipelines tailored to specific requirements. Capable of developing custom components, optimizing execution performance, and providing guidance and mentorship on best practices.",
+    "EXPERT": "Mastery of the skill with near-flawless execution. Considered an authoritative expert, establishing architectural standards, creating innovative production-grade solutions, and actively contributing to community or organizational thought leadership.",
 }
 
 # ============================================================================

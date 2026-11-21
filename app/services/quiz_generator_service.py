@@ -562,7 +562,7 @@ def compute_skill_radar_report(
         ans = answers_by_qid.get(q.id)
         earned = Decimal(str(ans.score_awarded or 0)) if ans else Decimal(0)
         max_p = Decimal(str(q.points or 1.0))
-        diff = q.difficulty.upper() if q.difficulty else "NOVICE"
+        diff = q.difficulty.upper() if q.difficulty else "NO_EXPERIENCE"
         items_by_skill[code]["answers"].append(
             {
                 "difficulty": diff,

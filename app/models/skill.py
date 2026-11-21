@@ -118,7 +118,7 @@ class SkillLevelRubric(Base):
     __tablename__ = "skill_level_rubric"
     __table_args__ = (
         CheckConstraint(
-            "level IN ('NOVICE', 'BEGINNER', 'COMPETENT', 'PROFICIENT', 'MASTER')",
+            "level IN ('NO_EXPERIENCE', 'BASIC', 'INTERMEDIATE', 'ADVANCED', 'EXPERT', 'NOVICE', 'BEGINNER', 'COMPETENT', 'PROFICIENT', 'MASTER')",
             name="ck_skill_level_rubric_level",
         ),
         UniqueConstraint("skill_id", "level", name="uq_skill_level_rubric"),

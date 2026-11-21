@@ -114,15 +114,15 @@ def test_admin_group_and_skill_lifecycle(db: Session):
     )
     assert skill.code == "JAVA_OOP"
     assert skill.group_id == group.id
-    # 5 Dreyfus rubrics auto-bootstrapped
+    # 5 rubrics auto-bootstrapped
     assert len(skill.rubrics) == 5
     levels = {r.level for r in skill.rubrics}
-    assert levels == {"NOVICE", "BEGINNER", "COMPETENT", "PROFICIENT", "MASTER"}
+    assert levels == {"NO_EXPERIENCE", "BASIC", "INTERMEDIATE", "ADVANCED", "EXPERT"}
 
-    # 4. Update rubric for Competent
+    # 4. Update rubric for Intermediate
     rubric = admin_upsert_rubric(
         skill_id=skill.id,
-        level="COMPETENT",
+        level="INTERMEDIATE",
         payload=SkillLevelRubricUpdate(description="Design inheritance hierarchies", threshold_pct=72),
         db=db,
     )
