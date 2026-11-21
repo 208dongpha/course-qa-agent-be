@@ -25,6 +25,7 @@ from app.services import (
     chat_service,
     history_service,
     rag_service,
+    web_relevance_service,
 )
 from app.services.chat_service import stream_chat
 
@@ -396,6 +397,15 @@ def test_internet_without_results_still_persists_the_turn(db_session: Session, m
     assert rows[1].content == rag_service.NO_SOURCE_MESSAGE
 
 
+def _keep_all_web_results(monkeypatch) -> None:
+    """The AI-168 judge is an LLM call; these tests only exercise the chat flow."""
+
+    async def keep_all(_question, results, **_kwargs):
+        return list(results)
+
+    monkeypatch.setattr(web_relevance_service, "judge_web_results", keep_all)
+
+
 def test_internet_answer_persists_streamed_text_and_citations(
     db_session: Session, monkeypatch
 ) -> None:
@@ -420,6 +430,7 @@ def test_internet_answer_persists_streamed_text_and_citations(
         lambda db, *, question, class_id: _internet_decision(question),
     )
     monkeypatch.setattr(rag_service, "search_internet", lambda question: web_results)
+    _keep_all_web_results(monkeypatch)
 
     events = asyncio.run(
         _collect(
@@ -494,6 +505,7 @@ def test_internet_follow_up_keeps_history_and_searches_the_standalone_question(
         lambda db, *, question, class_id: _internet_decision(question),
     )
     monkeypatch.setattr(rag_service, "search_internet", search)
+    _keep_all_web_results(monkeypatch)
 
     events = asyncio.run(
         _collect(
