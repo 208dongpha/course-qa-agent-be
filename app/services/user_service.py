@@ -9,7 +9,6 @@ lowercase aliases from the .xlsx ``type`` column.
 from __future__ import annotations
 
 import re
-import secrets
 import unicodedata
 import uuid
 
@@ -64,11 +63,11 @@ def _initials(full_name: str) -> str:
     return "".join(c for c in letters if "A" <= c <= "Z")
 
 
-def generate_student_code(db: Session, full_name: str) -> str:
-    """Random MSSV as INITIALS_NNNN (e.g. TVA_4821).
+def _next_code(db: Session, column, full_name: str, label: str) -> str:
+    """Allocate the next INITIALS_NNNN for one prefix, in increasing order.
 
-    The 4-digit part is random, not sequential; collisions with existing
-    codes of the same prefix are retried (unguessable, no ordering leak).
+    The suffix is ``max(existing) + 1`` rather than a random draw, so a roster
+    sorts in creation order. Existing codes are only read, never rewritten.
     """
     prefix = _initials(full_name)[:MAX_CODE_PREFIX_LENGTH]
     if not prefix:
@@ -76,43 +75,25 @@ def generate_student_code(db: Session, full_name: str) -> str:
             "A full name with at least one Latin letter (A-Z) is required to generate a code."
         )
     like = f"{prefix}_%"
-    existing = [r[0] for r in db.query(User.student_code).filter(User.student_code.like(like)).all()]
-    taken = set()
+    existing = [r[0] for r in db.query(column).filter(column.like(like)).all()]
+    highest = 0
     for code in existing:
         m = re.fullmatch(rf"{re.escape(prefix)}_([0-9]{{4}})", code or "")
         if m:
-            taken.add(m.group(1))
-    # 10_000 possible suffixes; bail out rather than loop forever.
-    if len(taken) >= 10_000:
-        raise DomainError(f"Student code space exhausted for prefix '{prefix}'.")
-    for _ in range(100):
-        suffix = f"{secrets.randbelow(10_000):04d}"
-        if suffix not in taken:
-            return f"{prefix}_{suffix}"
-    raise DomainError(f"Could not allocate a student code for prefix '{prefix}'.")
+            highest = max(highest, int(m.group(1)))
+    if highest >= 9_999:
+        raise DomainError(f"{label} code space exhausted for prefix '{prefix}'.")
+    return f"{prefix}_{highest + 1:04d}"
+
+
+def generate_student_code(db: Session, full_name: str) -> str:
+    """Sequential MSSV as INITIALS_NNNN (e.g. TVA_0001)."""
+    return _next_code(db, User.student_code, full_name, "Student")
 
 
 def generate_staff_code(db: Session, full_name: str) -> str:
-    """Random MSNV as INITIALS_NNNN, mirroring MSSV generation."""
-    prefix = _initials(full_name)[:MAX_CODE_PREFIX_LENGTH]
-    if not prefix:
-        raise DomainError(
-            "A full name with at least one Latin letter (A-Z) is required to generate a code."
-        )
-    like = f"{prefix}_%"
-    existing = [r[0] for r in db.query(User.staff_code).filter(User.staff_code.like(like)).all()]
-    taken = set()
-    for code in existing:
-        m = re.fullmatch(rf"{re.escape(prefix)}_([0-9]{{4}})", code or "")
-        if m:
-            taken.add(m.group(1))
-    if len(taken) >= 10_000:
-        raise DomainError(f"Staff code space exhausted for prefix '{prefix}'.")
-    for _ in range(100):
-        suffix = f"{secrets.randbelow(10_000):04d}"
-        if suffix not in taken:
-            return f"{prefix}_{suffix}"
-    raise DomainError(f"Could not allocate a staff code for prefix '{prefix}'.")
+    """Sequential MSNV as INITIALS_NNNN, mirroring MSSV generation."""
+    return _next_code(db, User.staff_code, full_name, "Staff")
 
 
 def normalize_student_code(raw: str | None) -> str | None:
