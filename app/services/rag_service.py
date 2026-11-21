@@ -746,6 +746,70 @@ GenerateAnswer = Callable[[str, str], str]
 InternetSearch = Callable[[str], Sequence[WebResult]]
 
 
+def filter_relevant_web_results(
+    question: str,
+    results: Sequence[WebResult],
+    *,
+    threshold: float | None = None,
+    score_fn: Callable[[str, str], float] | None = None,
+) -> list[WebResult]:
+    """Drop web results that do not answer the question (AI-168).
+
+    A search engine returns pages that match the *words* of a query, not pages
+    that answer it. Scoring each result against the question before it reaches
+    the prompt keeps an off-topic page from becoming a citation.
+
+    The score is the Cross Encoder relevance in ``[0, 1]``. The threshold comes
+    from ``WEB_RELEVANCE_THRESHOLD``; ``0`` disables the filter. Only the drop
+    count and the scores are logged — never the question, the page text or the
+    URL.
+    """
+
+    if not results:
+        return []
+
+    cutoff = settings.web_relevance_threshold if threshold is None else threshold
+    if cutoff <= 0:
+        return list(results)
+
+    if score_fn is None:
+        from app.services import reranker_service
+
+        if not reranker_service.is_ready():
+            # Loading the Cross Encoder takes seconds and can fail outright; a
+            # cold model must not consume the answer budget. The app warms it
+            # up at startup, so this only degrades when warm-up did not run.
+            logger.info(
+                "Web relevance filter skipped: Cross Encoder is not loaded; keeping %d results.",
+                len(results),
+            )
+            return list(results)
+        score_fn = reranker_service.score_text_pair
+
+    kept: list[WebResult] = []
+    dropped = 0
+    for result in results:
+        try:
+            score = float(score_fn(question, f"{result.title} {result.content}"))
+        except Exception:  # noqa: BLE001 - a scorer failure must not lose the result
+            logger.warning("Web relevance scoring failed; keeping the result.")
+            kept.append(result)
+            continue
+        if score >= cutoff:
+            kept.append(result)
+        else:
+            dropped += 1
+
+    if dropped:
+        logger.info(
+            "Dropped %d of %d web results below the relevance threshold %.2f.",
+            dropped,
+            len(results),
+            cutoff,
+        )
+    return kept
+
+
 def prepare_web_answer(
     question: str,
     results: Sequence[WebResult],
