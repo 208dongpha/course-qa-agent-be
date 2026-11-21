@@ -118,7 +118,7 @@ def seed_class_and_skills(db_session: Session):
     db_session.flush()
 
     for s in (skill_oop, skill_sql):
-        for lvl, th in (("NOVICE", 80), ("BEGINNER", 75), ("COMPETENT", 70), ("PROFICIENT", 65), ("MASTER", 60)):
+        for lvl, th in (("NO_EXPERIENCE", 80), ("BASIC", 75), ("INTERMEDIATE", 70), ("ADVANCED", 65), ("EXPERT", 60)):
             r = SkillLevelRubric(
                 id=uuid.uuid4(),
                 skill_id=s.id,
@@ -147,9 +147,9 @@ def seed_class_and_skills(db_session: Session):
         "Which metric would you instrument to confirm that {code} ({name}) practices hold at {level}?",
         "Given conflicting stakeholder requests, how should a {level} lead defend a {code} ({name}) decision?",
     ]
-    level_offsets = {"NOVICE": 0, "BEGINNER": 4, "COMPETENT": 8}
+    level_offsets = {"NO_EXPERIENCE": 0, "BASIC": 4, "INTERMEDIATE": 8}
     for s in (skill_oop, skill_sql):
-        for lvl in ("NOVICE", "BEGINNER", "COMPETENT"):
+        for lvl in ("NO_EXPERIENCE", "BASIC", "INTERMEDIATE"):
             for i in range(4):
                 template = question_templates[level_offsets[lvl] + i]
                 bq = BankQuestion(
@@ -246,7 +246,7 @@ def _add_bank_question(
     clazz: Class,
     skill: Skill,
     question: str,
-    difficulty: str = "NOVICE",
+    difficulty: str = "NO_EXPERIENCE",
     question_type: str = "SINGLE_CHOICE",
     option_texts: tuple[str, ...] = ("alpha", "beta", "gamma", "delta"),
     correct_index: int = 0,
@@ -296,7 +296,7 @@ def _fake_bank_question(
     class_id,
     skill_id,
     question: str,
-    difficulty: str = "NOVICE",
+    difficulty: str = "NO_EXPERIENCE",
     question_type: str = "SINGLE_CHOICE",
     options=None,
     confidence=None,
@@ -375,7 +375,7 @@ def test_blueprint_endpoint_rejects_invalid_bank_question(
         json={
             "title": "Invalid Bank Quiz",
             "target_skill_ids": [str(skill.id)],
-            "target_levels": ["NOVICE"],
+            "target_levels": ["NO_EXPERIENCE"],
             "questions_per_level": 1,
             "auto_generate_missing": False,
         },
@@ -421,7 +421,7 @@ def test_blueprint_skips_invalid_bank_question_and_uses_next_valid(
     quiz = generate_quiz_from_blueprint(
         db=db_session,
         class_id=clazz.id,
-        req=_blueprint_request([BlueprintSkillCell(skill_id=skill.id, difficulty="NOVICE", count=1)]),
+        req=_blueprint_request([BlueprintSkillCell(skill_id=skill.id, difficulty="NO_EXPERIENCE", count=1)]),
         user_id=teacher.id,
     )
 
@@ -450,7 +450,7 @@ def test_blueprint_rejects_duplicate_bank_questions_with_different_ids(
             db=db_session,
             class_id=clazz.id,
             req=_blueprint_request(
-                [BlueprintSkillCell(skill_id=skill.id, difficulty="NOVICE", count=2)]
+                [BlueprintSkillCell(skill_id=skill.id, difficulty="NO_EXPERIENCE", count=2)]
             ),
             user_id=teacher.id,
         )
@@ -481,8 +481,8 @@ def test_blueprint_blocks_cross_cell_duplicate(
             class_id=clazz.id,
             req=_blueprint_request(
                 [
-                    BlueprintSkillCell(skill_id=skill_one.id, difficulty="NOVICE", count=1),
-                    BlueprintSkillCell(skill_id=skill_two.id, difficulty="NOVICE", count=1),
+                    BlueprintSkillCell(skill_id=skill_one.id, difficulty="NO_EXPERIENCE", count=1),
+                    BlueprintSkillCell(skill_id=skill_two.id, difficulty="NO_EXPERIENCE", count=1),
                 ]
             ),
             user_id=teacher.id,
@@ -518,8 +518,8 @@ def test_blueprint_refills_cross_cell_duplicate_from_same_cell(
         class_id=clazz.id,
         req=_blueprint_request(
             [
-                BlueprintSkillCell(skill_id=skill_one.id, difficulty="NOVICE", count=1),
-                BlueprintSkillCell(skill_id=skill_two.id, difficulty="NOVICE", count=1),
+                BlueprintSkillCell(skill_id=skill_one.id, difficulty="NO_EXPERIENCE", count=1),
+                BlueprintSkillCell(skill_id=skill_two.id, difficulty="NO_EXPERIENCE", count=1),
             ]
         ),
         user_id=teacher.id,
@@ -594,7 +594,7 @@ def test_blueprint_generated_fallback_retries_bad_candidates(
         db=db_session,
         class_id=clazz.id,
         req=_blueprint_request(
-            [BlueprintSkillCell(skill_id=skill.id, difficulty="NOVICE", count=3)],
+            [BlueprintSkillCell(skill_id=skill.id, difficulty="NO_EXPERIENCE", count=3)],
             auto_generate_missing=True,
         ),
         user_id=teacher.id,
@@ -604,7 +604,7 @@ def test_blueprint_generated_fallback_retries_bad_candidates(
     assert calls["count"] == 2
     assert len(questions) == 3
     assert {question.skill_id for question in questions} == {skill.id}
-    assert {question.difficulty for question in questions} == {"NOVICE"}
+    assert {question.difficulty for question in questions} == {"NO_EXPERIENCE"}
     assert {question.question for question in questions} == {
         bank_question.question,
         "Which generated replacement validates the first missing slot?",
@@ -639,7 +639,7 @@ def test_blueprint_exhausted_generation_leaves_no_partial_quiz(
             db=db_session,
             class_id=clazz.id,
             req=_blueprint_request(
-                [BlueprintSkillCell(skill_id=skill.id, difficulty="NOVICE", count=1)],
+                [BlueprintSkillCell(skill_id=skill.id, difficulty="NO_EXPERIENCE", count=1)],
                 auto_generate_missing=True,
             ),
             user_id=teacher.id,
@@ -675,7 +675,7 @@ def test_blueprint_keeps_low_confidence_generated_question_with_flag(
         db=db_session,
         class_id=clazz.id,
         req=_blueprint_request(
-            [BlueprintSkillCell(skill_id=skill.id, difficulty="NOVICE", count=1)],
+            [BlueprintSkillCell(skill_id=skill.id, difficulty="NO_EXPERIENCE", count=1)],
             auto_generate_missing=True,
         ),
         user_id=teacher.id,
@@ -709,7 +709,7 @@ def test_blueprint_preserves_fill_in_blank_answers_and_skill_mapping(
         db=db_session,
         class_id=clazz.id,
         req=_blueprint_request(
-            [BlueprintSkillCell(skill_id=skill.id, difficulty="NOVICE", count=1)]
+            [BlueprintSkillCell(skill_id=skill.id, difficulty="NO_EXPERIENCE", count=1)]
         ),
         user_id=teacher.id,
     )
@@ -718,7 +718,7 @@ def test_blueprint_preserves_fill_in_blank_answers_and_skill_mapping(
     assert spy.calls == 0
     assert question.question_type == "FILL_IN_BLANK"
     assert question.skill_id == skill.id
-    assert question.difficulty == "NOVICE"
+    assert question.difficulty == "NO_EXPERIENCE"
     assert question.grading_config[FILL_IN_BLANK_ANSWERS_KEY] == ["42"]
 
 
@@ -732,10 +732,10 @@ def test_blueprint_happy_path_keeps_counts_and_cell_mapping(
     skill_sql = data["skill_sql"]
 
     cells = [
-        BlueprintSkillCell(skill_id=skill_oop.id, difficulty="NOVICE", count=2),
-        BlueprintSkillCell(skill_id=skill_oop.id, difficulty="BEGINNER", count=2),
-        BlueprintSkillCell(skill_id=skill_sql.id, difficulty="NOVICE", count=2),
-        BlueprintSkillCell(skill_id=skill_sql.id, difficulty="BEGINNER", count=2),
+        BlueprintSkillCell(skill_id=skill_oop.id, difficulty="NO_EXPERIENCE", count=2),
+        BlueprintSkillCell(skill_id=skill_oop.id, difficulty="BASIC", count=2),
+        BlueprintSkillCell(skill_id=skill_sql.id, difficulty="NO_EXPERIENCE", count=2),
+        BlueprintSkillCell(skill_id=skill_sql.id, difficulty="BASIC", count=2),
     ]
     quiz = generate_quiz_from_blueprint(
         db=db_session,
@@ -751,10 +751,10 @@ def test_blueprint_happy_path_keeps_counts_and_cell_mapping(
         key = (question.skill_id, question.difficulty)
         counts[key] = counts.get(key, 0) + 1
     assert counts == {
-        (skill_oop.id, "NOVICE"): 2,
-        (skill_oop.id, "BEGINNER"): 2,
-        (skill_sql.id, "NOVICE"): 2,
-        (skill_sql.id, "BEGINNER"): 2,
+        (skill_oop.id, "NO_EXPERIENCE"): 2,
+        (skill_oop.id, "BASIC"): 2,
+        (skill_sql.id, "NO_EXPERIENCE"): 2,
+        (skill_sql.id, "BASIC"): 2,
     }
 
 
@@ -796,7 +796,7 @@ def test_generate_quiz_from_blueprint(client, db_session, seed_class_and_skills)
         "time_limit_minutes": 45,
         "passing_score": 70.0,
         "target_skill_ids": [str(skill_oop.id), str(skill_sql.id)],
-        "target_levels": ["NOVICE", "BEGINNER"],
+        "target_levels": ["NO_EXPERIENCE", "BASIC"],
         "questions_per_level": 2,
         "shuffle_questions": True,
         "shuffle_options": True,
@@ -818,7 +818,7 @@ def test_generate_quiz_from_blueprint(client, db_session, seed_class_and_skills)
 
     # Verify each question has options with exactly 1 correct answer
     for q in quiz_data["questions"]:
-        assert q["difficulty"] in ("NOVICE", "BEGINNER")
+        assert q["difficulty"] in ("NO_EXPERIENCE", "BASIC")
         assert len(q["options"]) == 4
         correct_count = sum(1 for o in q["options"] if o["is_correct"])
         assert correct_count == 1
@@ -839,7 +839,7 @@ def test_swap_or_regenerate_question(client, db_session, seed_class_and_skills):
         json={
             "title": "OOP Quiz",
             "target_skill_ids": [str(skill_oop.id)],
-            "target_levels": ["NOVICE"],
+            "target_levels": ["NO_EXPERIENCE"],
             "questions_per_level": 1,
         },
         headers=headers,
@@ -857,7 +857,7 @@ def test_swap_or_regenerate_question(client, db_session, seed_class_and_skills):
     updated_quiz = regen_res.json()
     new_q = updated_quiz["questions"][0]
     assert new_q["id"] == target_q["id"]  # Same question slot
-    assert new_q["difficulty"] == "NOVICE"
+    assert new_q["difficulty"] == "NO_EXPERIENCE"
     assert len(new_q["options"]) == 4
 
 
@@ -879,7 +879,7 @@ def test_compute_skill_radar_report(db_session, seed_class_and_skills):
 
     # Create questions for Novice, Beginner, Competent
     qq_list = []
-    for idx, lvl in enumerate(["NOVICE", "BEGINNER", "COMPETENT"]):
+    for idx, lvl in enumerate(["NO_EXPERIENCE", "BASIC", "INTERMEDIATE"]):
         for i in range(3):
             qq = QuizQuestion(
                 id=uuid.uuid4(),
@@ -908,7 +908,7 @@ def test_compute_skill_radar_report(db_session, seed_class_and_skills):
     # Student answers 100% on Novice, 100% on Beginner, 0% on Competent
     answers_map = {}
     for qq in qq_list:
-        score = 1.0 if qq.difficulty in ("NOVICE", "BEGINNER") else 0.0
+        score = 1.0 if qq.difficulty in ("NO_EXPERIENCE", "BASIC") else 0.0
         ans = QuizAnswer(
             id=uuid.uuid4(),
             attempt_id=attempt.id,
@@ -923,10 +923,10 @@ def test_compute_skill_radar_report(db_session, seed_class_and_skills):
     assert len(radar) == 1
     item = radar[0]
     assert item.skill_code == "OOP_DESIGN"
-    # Passed Novice & Beginner, blocked at Competent -> Achieved BEGINNER
-    assert item.achieved_level == "BEGINNER"
+    # Passed NO_EXPERIENCE & BASIC, blocked at INTERMEDIATE -> Achieved BASIC
+    assert item.achieved_level == "BASIC"
     assert item.is_blocked is True
-    assert item.blocked_at == "COMPETENT"
+    assert item.blocked_at == "INTERMEDIATE"
 
 
 def test_show_solutions_flag_and_sanitization(db_session, seed_class_and_skills):
@@ -955,7 +955,7 @@ def test_show_solutions_flag_and_sanitization(db_session, seed_class_and_skills)
         skill_id=skill_oop.id,
         question_type="SINGLE_CHOICE",
         question="Secret question?",
-        difficulty="NOVICE",
+        difficulty="NO_EXPERIENCE",
         points=1.0,
         explanation="Secret explanation",
         order_index=0,
