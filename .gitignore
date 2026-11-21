@@ -26,3 +26,6 @@ docker-compose.override.yml
 .impeccable
 .DS_Store
 Thumbs.db
+
+# Local scratch for eval runs
+.eval-scratch/
