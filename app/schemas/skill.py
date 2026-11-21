@@ -4,11 +4,33 @@ from __future__ import annotations
 
 import uuid
 from datetime import datetime
-from typing import Literal
+from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-SkillLevel = Literal["NOVICE", "BEGINNER", "COMPETENT", "PROFICIENT", "MASTER"]
+SkillLevel = Literal[
+    "NO_EXPERIENCE",
+    "BASIC",
+    "INTERMEDIATE",
+    "ADVANCED",
+    "EXPERT",
+    "NOVICE",
+    "BEGINNER",
+    "COMPETENT",
+    "PROFICIENT",
+    "MASTER",
+]
+
+LEVEL_NORMALIZATION = {
+    "NOVICE": "NO_EXPERIENCE",
+    "REMEMBER": "NO_EXPERIENCE",
+    "BEGINNER": "BASIC",
+    "UNDERSTAND": "BASIC",
+    "COMPETENT": "INTERMEDIATE",
+    "APPLY": "INTERMEDIATE",
+    "PROFICIENT": "ADVANCED",
+    "MASTER": "EXPERT",
+}
 
 
 # --- Rubric Schemas ---
@@ -17,6 +39,13 @@ class SkillLevelRubricBase(BaseModel):
     level: SkillLevel
     description: str = Field(min_length=1, description="Evaluation scope / tested understanding at this level")
     threshold_pct: int = Field(default=70, ge=1, le=100, description="Passing threshold percentage for this level")
+
+    @field_validator("level", mode="before")
+    @classmethod
+    def normalize_level(cls, v: Any) -> str:
+        if isinstance(v, str):
+            return LEVEL_NORMALIZATION.get(v.upper(), v.upper())
+        return v
 
 
 class SkillLevelRubricCreate(SkillLevelRubricBase):

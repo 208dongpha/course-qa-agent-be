@@ -34,16 +34,22 @@ EXCEL_HEADERS = [
 ]
 
 QUESTION_TYPES_LIST = ["SINGLE_CHOICE", "MULTIPLE_CHOICE", "FILL_IN_BLANK"]
-BLOOM_LEVELS_LIST = [
-    "REMEMBER",
-    "UNDERSTAND",
-    "APPLY",
+SKILL_LEVELS_LIST = [
+    "NO_EXPERIENCE",
+    "BASIC",
+    "INTERMEDIATE",
+    "ADVANCED",
+    "EXPERT",
     "NOVICE",
     "BEGINNER",
     "COMPETENT",
     "PROFICIENT",
     "MASTER",
+    "REMEMBER",
+    "UNDERSTAND",
+    "APPLY",
 ]
+BLOOM_LEVELS_LIST = SKILL_LEVELS_LIST
 OPTION_COLUMNS = ["Option A", "Option B", "Option C", "Option D", "Option E", "Option F"]
 OPTION_KEY_MAP = {
     "Option A": "A",
@@ -227,14 +233,14 @@ def validate_and_parse_quiz_excel(file_bytes_or_stream: bytes | io.BytesIO) -> E
             errors.append(ExcelRowError(row_idx, "Question", "Question content must not be empty."))
             row_has_errors = True
 
-        # 3. Difficulty validation (Bloom level)
-        diff_raw = get_val("Difficulty").upper() or "REMEMBER"
-        if diff_raw not in BLOOM_LEVELS_LIST:
+        # 3. Difficulty validation
+        diff_raw = get_val("Difficulty").upper() or "NO_EXPERIENCE"
+        if diff_raw not in SKILL_LEVELS_LIST:
             errors.append(
                 ExcelRowError(
                     row_idx,
                     "Difficulty",
-                    f"Invalid Difficulty '{diff_raw}'. Allowed Bloom levels: {', '.join(BLOOM_LEVELS_LIST)}",
+                    f"Invalid Difficulty '{diff_raw}'. Allowed levels: {', '.join(SKILL_LEVELS_LIST)}",
                 )
             )
             row_has_errors = True

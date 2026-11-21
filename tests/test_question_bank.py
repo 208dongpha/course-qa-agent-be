@@ -121,8 +121,8 @@ def test_question_bank_crud_and_counts(db_session: Session):
     assert res.total == 2
     assert res.counts_by_type.get("SINGLE_CHOICE") == 1
     assert res.counts_by_type.get("FILL_IN_BLANK") == 1
-    assert res.counts_by_difficulty.get("NOVICE") == 1
-    assert res.counts_by_difficulty.get("BEGINNER") == 1
+    assert res.counts_by_difficulty.get("REMEMBER") == 1
+    assert res.counts_by_difficulty.get("UNDERSTAND") == 1
 
     # 4. Filter by type
     single_res = question_bank_service.list_bank_questions(db_session, cls.id, question_type="SINGLE_CHOICE")
@@ -142,7 +142,7 @@ def test_question_bank_crud_and_counts(db_session: Session):
     )
     updated = question_bank_service.update_bank_question(db_session, cls.id, q1.id, update_payload)
     assert updated.points == 2.5
-    assert updated.difficulty == "COMPETENT"
+    assert updated.difficulty == "APPLY"
     assert updated.status == "DRAFT"
 
     # 7. Bulk update status
