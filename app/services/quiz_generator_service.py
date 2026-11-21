@@ -24,6 +24,7 @@ from app.models.skill import Skill
 from app.models.user import User
 from app.schemas.question_bank import DocumentQuestionGenRequest
 from app.schemas.quiz import (
+    LEVEL_NORMALIZATION,
     BlueprintAvailabilityResponse,
     BlueprintCellAvailability,
     BlueprintSkillCell,
@@ -74,9 +75,13 @@ def get_blueprint_availability(db: Session, class_id: uuid.UUID) -> BlueprintAva
         .group_by(BankQuestion.skill_id, BankQuestion.difficulty)
     )
     counts_rows = db.execute(counts_query).all()
-    counts_map: dict[tuple[uuid.UUID, str], int] = {
-        (row[0], row[1].upper()): row[2] for row in counts_rows
-    }
+    # Rows written before AI-160 still carry Dreyfus names (NOVICE, BEGINNER, ...);
+    # map them onto the standard levels the blueprint cells use, or they count as zero.
+    counts_map: dict[tuple[uuid.UUID, str], int] = {}
+    for skill_id, difficulty, count in counts_rows:
+        level = LEVEL_NORMALIZATION.get(str(difficulty).upper(), str(difficulty).upper())
+        key = (skill_id, level)
+        counts_map[key] = counts_map.get(key, 0) + count
 
     cells: list[BlueprintCellAvailability] = []
     total_bank = 0
