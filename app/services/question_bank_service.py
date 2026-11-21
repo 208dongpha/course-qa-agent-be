@@ -35,6 +35,11 @@ from app.schemas.question_bank import (
 )
 from app.services.llm.provider import get_llm_model
 from app.services.question_grounding import check_grounding, measure_lengths
+from app.services.quiz_guess_check import (
+    GUESS_FLAG,
+    answer_cue_flags,
+    measure_guess_rate,
+)
 from app.services.quiz_excel import (
     FILL_IN_BLANK_ANSWERS_KEY,
     export_quiz_to_workbook,
@@ -469,8 +474,21 @@ def generate_questions_from_documents(
             continue
         grounded_items.append(item)
 
+    # AI-206: a blind guesser sees only the stem and options. Items it gets
+    # right carry a tell, so they are flagged for the teacher instead of being
+    # silently approved. A model failure here must not drop the batch.
+    guess_report = None
+    guessed_items: set[int] = set()
+    if grounded_items:
+        try:
+            guess_report = measure_guess_rate(grounded_items, get_llm_model())
+            guessed_items = set(guess_report.flagged_indices)
+            logger.info("Quiz guess check: %s", guess_report.as_dict())
+        except Exception as exc:  # noqa: BLE001 - model boundary
+            logger.warning("Quiz guess check unavailable: %s", exc)
+
     created_questions: list[BankQuestion] = []
-    for item in grounded_items:
+    for index, item in enumerate(grounded_items):
         q_type = str(item.get("question_type", "SINGLE_CHOICE")).upper()
         if q_type not in ("SINGLE_CHOICE", "MULTIPLE_CHOICE", "FILL_IN_BLANK"):
             q_type = "SINGLE_CHOICE"
@@ -486,6 +504,12 @@ def generate_questions_from_documents(
         fill_answers = item.get("correct_answers", [])
         if q_type == "FILL_IN_BLANK" and fill_answers:
             grading_cfg[FILL_IN_BLANK_ANSWERS_KEY] = fill_answers
+
+        flags = answer_cue_flags(item)
+        if index in guessed_items:
+            flags.append(GUESS_FLAG)
+        if flags:
+            grading_cfg["validation_flags"] = flags
 
         bq = BankQuestion(
             id=uuid.uuid4(),
