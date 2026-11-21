@@ -105,6 +105,13 @@ class Settings(BaseSettings):
     # default; set RERANKER_ENABLED=false to fall back to raw vector order.
     # See docs/design/ai-162-reranker-default-decision.md.
     reranker_enabled: bool = Field(default=True, validation_alias="RERANKER_ENABLED")
+    # AI-168: a fetched web page must clear this Cross Encoder relevance score
+    # against the question before it may reach the answer. Pages below it are
+    # dropped and the drop is logged, so an off-topic result cannot become a
+    # citation. Set WEB_RELEVANCE_THRESHOLD=0 to keep every fetched page.
+    web_relevance_threshold: float = Field(
+        default=0.35, validation_alias="WEB_RELEVANCE_THRESHOLD"
+    )
 
     llm_model: ClassVar[str] = "models/gemini-3.5-flash-lite"
     llm_temperature: float = Field(default=1.0, validation_alias="LLM_TEMPERATURE")

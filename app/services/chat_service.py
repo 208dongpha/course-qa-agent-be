@@ -1123,6 +1123,11 @@ async def stream_chat(
                             else f"{class_name} {standalone_question or 'programming syntax reference'}"
                         )
                         web_results = await asyncio.to_thread(rag_service.search_internet, search_q)
+                        web_results = await asyncio.to_thread(
+                            rag_service.filter_relevant_web_results,
+                            standalone_question or search_q,
+                            web_results,
+                        )
                     except Exception as exc:  # noqa: BLE001
                         logger.warning("Web search for code help failed: %s", exc)
                         web_results = []
@@ -1173,6 +1178,11 @@ async def stream_chat(
                 )
                 yield _progress("searching", f"Searching comparison: {web_query}")
                 web_results = await asyncio.to_thread(rag_service.search_internet, web_query)
+                web_results = await asyncio.to_thread(
+                    rag_service.filter_relevant_web_results,
+                    standalone_question,
+                    web_results,
+                )
 
                 slide_chunks = [
                     c
@@ -1264,6 +1274,11 @@ async def stream_chat(
                 )
                 yield _progress("searching", search_label)
                 web_results = await asyncio.to_thread(rag_service.search_internet, web_query)
+                web_results = await asyncio.to_thread(
+                    rag_service.filter_relevant_web_results,
+                    standalone_question,
+                    web_results,
+                )
                 if not web_results:
                     substantive = [
                         c
