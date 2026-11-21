@@ -21,6 +21,13 @@ question-bank-gen-prompt:
     8. Equal length: Keep every question stem between 60 and 160 characters, and every answer option between 15 and 70 characters. All items in one batch must stay within these ranges so no question is easier or harder merely because it is longer. Count characters and shorten before answering. Exception: when the answer is a technical identifier that cannot be padded without becoming wrong or meaningless (a library header such as `<vector>`, a keyword, an operator, a function name), use the identifier as-is and keep the other options in that item equally short.
     9. Anti-test-taking heuristic & balanced options: The correct answer option must NEVER be the longest option among the choices. Make at least one or more distractors slightly longer or more detailed than the correct answer, so test-taking students who guess the longest option are penalized. All four options must have comparable length and specificity, so the correct answer cannot be identified by its shape alone. Put the detail in `explanation`, never in the correct option text.
     10. Option Position Randomization: The correct answer option MUST be uniformly and unpredictably distributed among positions A, B, C, and D across questions. Do not default to placing the correct answer in position A.
+    11. No answer-revealing tells. A student who has not read the material must not be able to pick the answer from the item's shape. Every one of these is a defect:
+        - The correct option is the most specific, or the only one carrying a number, a unit, a citation, or a code identifier.
+        - The distractors are absurd, off-topic, or trivially eliminable, so only one option could plausibly fit the stem.
+        - The stem repeats a distinctive phrase from the correct option, or the correct option restates the stem.
+        - The stem or an option hints at the answer ("obviously", "always", "never", "all of the above", "none of the above").
+        Distractors must be the misconceptions a student who half-understood the material would actually hold: same domain, same grammatical shape, same level of specificity as the correct option.
+    12. Options must be mutually exclusive and each one a complete answer to the stem on its own. Do not make one option a superset or a correction of another, because that ordering reveals the answer.
 
     Output format:
     Return ONLY a valid JSON object matching this exact schema. The values below are

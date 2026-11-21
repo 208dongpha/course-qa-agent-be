@@ -164,6 +164,12 @@ def _candidate_from_bank(bank_question: Any) -> tuple[GeneratedQuestion, list[st
     """Wrap a bank/generated row as a validator candidate plus its source flags."""
 
     source_flags = getattr(bank_question, "validation_flags", None) or []
+    if not source_flags:
+        # BankQuestion has no validation_flags column; AI-206 stores the cue
+        # flags inside grading_config, so read them from there.
+        grading_config = getattr(bank_question, "grading_config", None)
+        if isinstance(grading_config, dict):
+            source_flags = grading_config.get("validation_flags") or []
     return (
         GeneratedQuestion(
             data=_bank_question_payload(bank_question),
