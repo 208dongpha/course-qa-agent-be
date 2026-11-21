@@ -19,6 +19,7 @@ from __future__ import annotations
 import logging
 import re
 from collections.abc import Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -36,6 +37,10 @@ DEFAULT_GUESS_RATE_THRESHOLD = 0.5
 
 GUESS_FLAG = "ANSWER_GUESSABLE"
 LENGTH_FLAG = "ANSWER_LENGTH_CUE"
+
+# Each guess is one model call; a batch of 90 items would otherwise run them
+# one after another inside a single request.
+DEFAULT_GUESS_WORKERS = 8
 
 _GUESS_PROMPT = """You are a student who has NOT studied this material.
 You see only a question and its options. Pick the option you would guess.
@@ -185,23 +190,46 @@ def measure_guess_rate(
     model: Any,
     *,
     threshold: float = DEFAULT_GUESS_RATE_THRESHOLD,
+    max_workers: int = DEFAULT_GUESS_WORKERS,
 ) -> GuessReport:
     """Guess every item blind and flag the ones the guesser got right.
 
     A model error on one item is recorded and skipped; it never fails the batch,
     because the guess check is advisory and the teacher still reviews the draft.
+
+    The guesses are independent, so they run on a bounded pool. A batch of 90
+    items would otherwise hold the request open for 90 sequential model calls.
     """
     report = GuessReport()
+    candidates: list[tuple[int, str]] = []
     for index, item in enumerate(items):
         if not _option_texts(item):
             continue
         correct = _correct_label(item)
         if correct is None:
             continue
+        candidates.append((index, correct))
+
+    if not candidates:
+        return report
+
+    def _guess(entry: tuple[int, str]) -> tuple[int, str, str | None, str | None]:
+        index, correct = entry
         try:
-            guess = guess_correct_option(item, model)
+            return index, correct, guess_correct_option(items[index], model), None
         except Exception as exc:  # noqa: BLE001 - model boundary
-            report.errors.append(f"item {index}: {type(exc).__name__}: {exc}")
+            return index, correct, None, f"item {index}: {type(exc).__name__}: {exc}"
+
+    workers = max(1, min(max_workers, len(candidates)))
+    if workers == 1:
+        outcomes = [_guess(entry) for entry in candidates]
+    else:
+        with ThreadPoolExecutor(max_workers=workers) as executor:
+            outcomes = list(executor.map(_guess, candidates))
+
+    for index, correct, guess, error in sorted(outcomes, key=lambda row: row[0]):
+        if error is not None:
+            report.errors.append(error)
             continue
         report.checked += 1
         if guess is None:
@@ -211,6 +239,7 @@ def measure_guess_rate(
             report.guessed += 1
             report.flagged.append(f"item {index}: guessed {guess} (correct {correct})")
             report.flagged_indices.append(index)
+
     if report.checked and report.guess_rate >= threshold:
         logger.warning(
             "Quiz batch is guessable: %s of %s items guessed blind (rate %.2f).",
