@@ -56,8 +56,8 @@ def test_gated_evaluation_emax_table():
     res = report["skills"]["PY_BASIC"]
 
     # Đạt Novice, Beginner -> chặn tại Competent
-    assert res["achieved_level"] == "BEGINNER"
-    assert res["blocked_at"] == "COMPETENT"
+    assert res["achieved_level"] == "BASIC"
+    assert res["blocked_at"] == "INTERMEDIATE"
     # Đúng Master 2/3 (66.7% >= 60%) -> có gap
     assert res["has_foundation_gap"] is True
     # Nhưng 2/3 = 66.7% < 80% (ngưỡng anomaly) -> không bị gắn anomaly
@@ -87,12 +87,12 @@ def test_gated_evaluation_anomaly_trigger():
     res = report["skills"]["PY_ADVANCED"]
 
     assert res["achieved_level"] == "NONE"
-    assert res["reason"] == "BELOW_NOVICE_THRESHOLD"
-    assert res["blocked_at"] == "NOVICE"
+    assert res["reason"] == "BELOW_NO_EXPERIENCE_THRESHOLD"
+    assert res["blocked_at"] == "NO_EXPERIENCE"
     assert res["has_foundation_gap"] is True
     assert res["is_anomaly"] is True
 
-    # Radar: Base = 0, Bonus Novice: 50% * 20 / 80% = 12.5
+    # Radar: Base = 0, Bonus No Experience: 50% * 20 / 80% = 12.5
     assert res["radar_value"] == 12.5
 
 
@@ -114,8 +114,8 @@ def test_ceiling_reached():
     report = evaluate_skill_taxonomy(items)
     res = report["skills"]["SHORT_QUIZ"]
 
-    assert res["achieved_level"] == "BEGINNER"
-    assert res["ceiling_level"] == "BEGINNER"
+    assert res["achieved_level"] == "BASIC"
+    assert res["ceiling_level"] == "BASIC"
     assert res["ceiling_reached"] is True
     assert res["provisional"] is False
     assert res["radar_value"] == 40.0

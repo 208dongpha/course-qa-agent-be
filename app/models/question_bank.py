@@ -36,14 +36,20 @@ JSON_TYPE = JSON().with_variant(JSONB, "postgresql")
 
 BANK_QUESTION_TYPES = ("SINGLE_CHOICE", "MULTIPLE_CHOICE", "FILL_IN_BLANK")
 BANK_DIFFICULTY_LEVELS = (
+    "REMEMBER",
+    "UNDERSTAND",
+    "APPLY",
+    "ANALYZE",
+    "NO_EXPERIENCE",
+    "BASIC",
+    "INTERMEDIATE",
+    "ADVANCED",
+    "EXPERT",
     "NOVICE",
     "BEGINNER",
     "COMPETENT",
     "PROFICIENT",
     "MASTER",
-    "REMEMBER",
-    "UNDERSTAND",
-    "APPLY",
 )
 BANK_SOURCE_TYPES = ("DOCUMENT", "CHAT_MISCONCEPTION", "MANUAL", "EXCEL_IMPORT")
 BANK_STATUSES = ("DRAFT", "APPROVED", "ARCHIVED")
@@ -60,7 +66,7 @@ class BankQuestion(Base):
             name="ck_bank_question_type",
         ),
         CheckConstraint(
-            "difficulty IN ('NOVICE', 'BEGINNER', 'COMPETENT', 'PROFICIENT', 'MASTER', 'REMEMBER', 'UNDERSTAND', 'APPLY')",
+            "difficulty IN ('REMEMBER', 'UNDERSTAND', 'APPLY', 'ANALYZE', 'NO_EXPERIENCE', 'BASIC', 'INTERMEDIATE', 'ADVANCED', 'EXPERT', 'NOVICE', 'BEGINNER', 'COMPETENT', 'PROFICIENT', 'MASTER')",
             name="ck_bank_question_difficulty",
         ),
         CheckConstraint(

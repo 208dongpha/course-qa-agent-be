@@ -34,7 +34,8 @@ JSON_TYPE = JSON().with_variant(JSONB, "postgresql")
 
 QUIZ_STATUSES = ("DRAFT", "PUBLISHED", "ARCHIVED")
 QUESTION_TYPES = ("SINGLE_CHOICE", "MULTIPLE_CHOICE", "FILL_IN_BLANK")
-BLOOM_LEVELS = ("NOVICE", "BEGINNER", "COMPETENT", "PROFICIENT", "MASTER")
+SKILL_LEVELS = ("NO_EXPERIENCE", "BASIC", "INTERMEDIATE", "ADVANCED", "EXPERT")
+BLOOM_LEVELS = SKILL_LEVELS  # legacy alias for backward compatibility
 ATTEMPT_STATUSES = ("IN_PROGRESS", "SUBMITTED", "EXPIRED")
 OPTION_LABELS = ("A", "B", "C", "D", "E", "F")
 
@@ -132,7 +133,7 @@ class QuizQuestion(Base):
             name="ck_quiz_question_type",
         ),
         CheckConstraint(
-            "difficulty IN ('NOVICE', 'BEGINNER', 'COMPETENT', 'PROFICIENT', 'MASTER', 'REMEMBER', 'UNDERSTAND', 'APPLY')",
+            "difficulty IN ('REMEMBER', 'UNDERSTAND', 'APPLY', 'ANALYZE', 'NO_EXPERIENCE', 'BASIC', 'INTERMEDIATE', 'ADVANCED', 'EXPERT', 'NOVICE', 'BEGINNER', 'COMPETENT', 'PROFICIENT', 'MASTER')",
             name="ck_quiz_question_difficulty",
         ),
         CheckConstraint("points > 0", name="ck_quiz_question_points_positive"),
@@ -151,7 +152,7 @@ class QuizQuestion(Base):
         Float, nullable=False, default=1.0, server_default="1.0"
     )
     difficulty: Mapped[str] = mapped_column(
-        String(20), nullable=False, default="NOVICE", server_default="NOVICE"
+        String(20), nullable=False, default="NO_EXPERIENCE", server_default="NO_EXPERIENCE"
     )
     order_index: Mapped[int] = mapped_column(
         Integer, nullable=False, default=0, server_default="0"
