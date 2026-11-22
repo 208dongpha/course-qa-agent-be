@@ -72,12 +72,12 @@ class Quiz(Base):
     )
     title: Mapped[str] = mapped_column(String(255), nullable=False)
     description: Mapped[str | None] = mapped_column(Text, nullable=True)
-    time_limit_minutes: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    time_limit_minutes: Mapped[int | None] = mapped_column(Integer, nullable=True, default=45, server_default="45")
     passing_score: Mapped[float | None] = mapped_column(Float, nullable=True)
     # AI-153/AI-154: percentage is the source of truth; ``passing_score`` above
     # is only the cached point conversion shown to students/teachers.
     passing_percentage: Mapped[float] = mapped_column(
-        Float, nullable=False, default=50.0, server_default="50.0"
+        Float, nullable=False, default=70.0, server_default="70.0"
     )
     show_explanations: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=False, server_default="0"
@@ -175,6 +175,14 @@ class QuizQuestion(Base):
         back_populates="question",
         cascade="all, delete-orphan",
     )
+
+    @property
+    def skill_code(self) -> str | None:
+        return self.skill.code if self.skill else None
+
+    @property
+    def skill_name(self) -> str | None:
+        return self.skill.name if self.skill else None
 
 
 class QuizOption(Base):
