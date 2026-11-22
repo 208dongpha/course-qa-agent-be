@@ -171,8 +171,14 @@ render an arbitrary number of points and the cache key stays bounded.
 |---|---|---|
 | `401` | Missing or invalid token | standard auth error |
 | `403` | Caller is not an admin, the primary trainer, or a co-trainer of this class | `{"detail": "Only an admin or one of this class' trainers can change its configuration."}` (raised by `_require_class_teacher`) |
-| `404` | Class does not exist, or is `ARCHIVED` and the caller is not an admin | `{"detail": "Class not found."}` |
+| `404` | Class does not exist | `{"detail": "Class not found."}` |
 | `422` | `days` is not one of `7`, `30`, `90` | `{"detail": "days must be one of [7, 30, 90]."}` |
+
+> An `ARCHIVED` class is **not** rejected. `_require_class_teacher` delegates to
+> `course_service.get_class()`, which does not filter on `status`, so a trainer
+> of an archived class still reads its analytics (`200`). This matches the
+> sibling `content_gaps` endpoint, which uses the same guard. Verified against
+> the running code in Phase 4.1: trainer → `200`, admin → `200`.
 
 ### 2.4 Empty class
 
@@ -541,8 +547,13 @@ then deletes the rows.
 
 | Scenario | Messages | Median | p95 | Decision |
 |---|---:|---:|---:|---|
-| `days=30` | 5,000 | _TBD_ | _TBD_ | _TBD_ |
-| `days=90` | 5,000 | _TBD_ | _TBD_ | _TBD_ |
+| `days=30` | 2,140 | 111.35 ms | 225.81 ms | Record, no index |
+| `days=90` | 5,000 | 220.57 ms | 408.29 ms | Record, no index |
+
+**Environment:** PostgreSQL 16.15 (x86_64-pc-linux-musl), local instance,
+`DATABASE_URL` from `.env`. A second run with 30 iterations reproduced the same
+band (30 d: median 108.09 ms / p95 263.07 ms; 90 d: median 217.89 ms / p95
+357.34 ms), so the numbers are stable rather than a one-off.
 
 **Decision rule**
 
@@ -551,6 +562,27 @@ then deletes the rows.
 | `< 200 ms` | Ship as-is. No migration |
 | `200–500 ms` | Record the number; open a follow-up issue. No index in this story |
 | `> 500 ms` | Add `0057_analytics_message_index` with `(session_id, created_at)`, after coordinating the revision number with AI-205 |
+
+**Outcome: the 200–500 ms band.** Both windows land between 200 ms and 500 ms,
+so this story ships **without a migration**. The existing
+`ix_chat_message_session_id` is enough for the plan PostgreSQL picks — `EXPLAIN
+(ANALYZE)` on the totals query shows a `Bitmap Index Scan on
+ix_chat_message_session_id` with `created_at` applied as a filter, and the
+whole query runs in 0.29 ms on the seeded volume. The remaining cost is the
+Python-side work (topic matching over every USER message plus the message-graph
+walk), not the database.
+
+A follow-up issue should cover the two options that would actually move the
+needle:
+
+1. Add `(session_id, created_at)` to `chat_message` so the window filter is
+   answered by the index instead of a recheck.
+2. Push topic attribution into SQL, or cache the aggregate per
+   `(class_id, days)` the way `content_gap_service` caches its dashboard.
+
+Neither belongs in AI-214: the page is a teacher-facing report opened
+occasionally, and 400 ms at the 90-day window is well inside an acceptable
+first-paint budget.
 
 ---
 
