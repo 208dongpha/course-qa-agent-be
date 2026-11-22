@@ -2,7 +2,7 @@
 
 Uses in-memory SQLite (StaticPool) so CI stays DB-free. Covers:
 - seed roles/users (UUID User/Account),
-- verify_credentials helper (DB-backed credential check),
+- auth_service.authenticate (DB-backed credential check),
 - POST /api/auth/login (UUID LoginResponse, generic 401),
 - GET /api/auth/me with class scope.
 """
@@ -20,7 +20,7 @@ from app.core.deps import get_db
 from app.core.seed import seed_database
 from app.main import app
 from app.models.user import Role, User
-from app.services.auth import verify_credentials
+from app.services.auth_service import authenticate
 
 TEST_DB_URL = "sqlite://"
 
@@ -83,22 +83,23 @@ def test_seed_creates_roles_and_uuid_users(db_session):
     assert admin.full_name
 
 
-def test_verify_credentials_db_backed(db_session):
+def test_authenticate_db_backed(db_session):
     seed_database(db_session)
 
-    result = verify_credentials("admin@academic.edu.vn", "Admin@123", db=db_session)
-    assert result["identifier"] == "admin@academic.edu.vn"
-    assert result["role"] == "admin"
+    admin = authenticate(db_session, "admin@academic.edu.vn", "Admin@123")
+    assert admin is not None
+    assert admin.email == "admin@academic.edu.vn"
+    assert admin.role.name == "ADMIN"
 
-    result = verify_credentials("teacher@academic.edu.vn", "Teacher@123", db=db_session)
-    assert result["role"] == "trainer"
+    teacher = authenticate(db_session, "teacher@academic.edu.vn", "Teacher@123")
+    assert teacher is not None
+    assert teacher.role.name == "TRAINER"
 
-    result = verify_credentials("student@academic.edu.vn", "Student@123", db=db_session)
-    assert result["role"] == "student"
+    student = authenticate(db_session, "student@academic.edu.vn", "Student@123")
+    assert student is not None
+    assert student.role.name == "STUDENT"
 
-    with pytest.raises(Exception) as exc_info:
-        verify_credentials("admin@academic.edu.vn", "WrongPassword", db=db_session)
-    assert getattr(exc_info.value, "status_code", None) == 401
+    assert authenticate(db_session, "admin@academic.edu.vn", "WrongPassword") is None
 
 
 def test_api_login_uuid_contract(client):

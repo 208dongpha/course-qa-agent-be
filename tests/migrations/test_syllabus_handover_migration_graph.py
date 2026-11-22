@@ -20,13 +20,35 @@ EMAIL_OUTBOX_REVISION = "0051_email_outbox_timeline"
 EMAIL_MERGE_REVISION = "0052_merge_email_outbox_consent"
 SKILL_TAXONOMY_REVISION = "0053_global_skill_taxonomy"
 SKILL_BANK_REVISION = "0054_seed_skill_bank"
-HEAD_REVISION = "0055_chat_cursor_pagination"
+CHAT_CURSOR_REVISION = "0055_chat_cursor_pagination"
+HEAD_REVISION = "0056_sync_skill_levels"
 
 BASELINE_DDL = (
     'CREATE TABLE "user" (id CHAR(32) PRIMARY KEY)',
     'CREATE TABLE "class" (id CHAR(32) PRIMARY KEY)',
     'CREATE TABLE "document" (id CHAR(32) PRIMARY KEY)',
     'CREATE TABLE "ticket" (id CHAR(32) PRIMARY KEY, class_id CHAR(32), trainer_id CHAR(32))',
+    # 0053_global_skill_taxonomy alters the class-scoped skill tables created by
+    # 0041_skill_taxonomy, which this fixture skips by stamping at 0040.
+    (
+        'CREATE TABLE "skill" (id CHAR(32) PRIMARY KEY, class_id CHAR(32),'
+        " code VARCHAR(100) UNIQUE, name VARCHAR(255), category VARCHAR(100),"
+        " description TEXT, created_at DATETIME, updated_at DATETIME)"
+    ),
+    (
+        'CREATE TABLE "skill_level_rubric" (id CHAR(32) PRIMARY KEY, skill_id CHAR(32),'
+        " level VARCHAR(20), description TEXT, threshold_pct INTEGER,"
+        " created_at DATETIME, updated_at DATETIME, UNIQUE (skill_id, level))"
+    ),
+    (
+        'CREATE TABLE "quiz_question" (id CHAR(32) PRIMARY KEY, skill_id CHAR(32),'
+        " difficulty VARCHAR(20))"
+    ),
+    'CREATE TABLE "bank_question" (id CHAR(32) PRIMARY KEY, difficulty VARCHAR(20))',
+    (
+        'CREATE TABLE "chat_session" (id CHAR(32) PRIMARY KEY, user_id CHAR(32),'
+        " is_pinned BOOLEAN, updated_at DATETIME, pinned_at DATETIME)"
+    ),
 )
 
 
@@ -249,7 +271,9 @@ def test_graph_is_a_single_merge_head():
 
     assert script.get_heads() == [HEAD_REVISION]
     head = script.get_revision(HEAD_REVISION)
-    assert head.down_revision == SKILL_BANK_REVISION
+    assert head.down_revision == CHAT_CURSOR_REVISION
+    chat_cursor = script.get_revision(CHAT_CURSOR_REVISION)
+    assert chat_cursor.down_revision == SKILL_BANK_REVISION
     skill_bank = script.get_revision(SKILL_BANK_REVISION)
     assert skill_bank.down_revision == SKILL_TAXONOMY_REVISION
     skill_taxonomy = script.get_revision(SKILL_TAXONOMY_REVISION)
