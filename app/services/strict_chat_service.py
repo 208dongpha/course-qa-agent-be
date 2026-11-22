@@ -631,7 +631,7 @@ async def stream_chat(
 
             offer = None
             if (
-                result.status in ("partial", "none")
+                result.status == "none"
                 and user_id is not None
                 and resolved_session_id is not None
             ):

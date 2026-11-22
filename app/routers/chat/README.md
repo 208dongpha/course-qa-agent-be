@@ -14,14 +14,15 @@ store a `section` locator derived from chunk
 uploaded document rows receives the deterministic Vietnamese no-materials
 message before scope/retrieval/model/web/consent; pending or failed uploads
 still count as rows and continue through the normal no-evidence/consent path.
-Partial/none turns emit a
-`consent` SSE event with a user-bound offer. No web search occurs before
-`POST /api/chat/consent/{offer_id}` receives an explicit accept. The accepted
-web answer is persisted as a separate `used_web_search=true` assistant message
-and never receives course documents or prior doc answers. `GET
-/api/chat/consent/pending` and `pending_consent` on history detail restore the
-offer after reload. The legacy `docs_plus_web`/`web_search`/`code_help` paths
-are no longer wired to this endpoint.
+A `none` turn emits a `consent` SSE event with a user-bound offer. No web
+search occurs before `POST /api/chat/consent/{offer_id}` receives an explicit
+accept. A partial result streams only its grounded part and does not emit an
+offer; only the no-evidence `none` result offers the full-question web search.
+The accepted web answer is persisted as a separate `used_web_search=true`
+assistant message and never receives course documents or prior doc answers.
+`GET /api/chat/consent/pending` and `pending_consent` on history detail restore
+the offer after reload. The legacy `docs_plus_web`/`web_search`/`code_help`
+paths are no longer wired to this endpoint.
 
 | Jira | Story | Assignee | Status |
 |---|---|---|---|
