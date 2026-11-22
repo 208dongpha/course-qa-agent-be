@@ -955,6 +955,47 @@ def test_migration_merge_upgrade_and_downgrade(tmp_path):
                 "id CHAR(32) PRIMARY KEY, target_trainer_id CHAR(32), reason TEXT)"
             )
         )
+        # 0053_global_skill_taxonomy alters the class-scoped skill table created
+        # by 0041_skill_taxonomy, which this fixture skips by stamping at 0046.
+        # Without it the upgrade to head fails reflecting a missing table.
+        conn.execute(
+            text(
+                'CREATE TABLE "skill" ('
+                "id CHAR(32) PRIMARY KEY, class_id CHAR(32), code VARCHAR(100) UNIQUE,"
+                " name VARCHAR(255), category VARCHAR(100), description TEXT,"
+                " created_at DATETIME, updated_at DATETIME)"
+            )
+        )
+        conn.execute(
+            text(
+                'CREATE TABLE "skill_level_rubric" ('
+                "id CHAR(32) PRIMARY KEY, skill_id CHAR(32), level VARCHAR(20),"
+                " description TEXT, threshold_pct INTEGER,"
+                " created_at DATETIME, updated_at DATETIME,"
+                " UNIQUE (skill_id, level))"
+            )
+        )
+        # 0053 deduplicates quiz_question.skill_id and 0056 rewrites difficulty
+        # on quiz_question and bank_question; 0055 indexes chat_session.
+        conn.execute(
+            text(
+                'CREATE TABLE "quiz_question" ('
+                "id CHAR(32) PRIMARY KEY, skill_id CHAR(32), difficulty VARCHAR(20))"
+            )
+        )
+        conn.execute(
+            text(
+                'CREATE TABLE "bank_question" ('
+                "id CHAR(32) PRIMARY KEY, difficulty VARCHAR(20))"
+            )
+        )
+        conn.execute(
+            text(
+                'CREATE TABLE "chat_session" ('
+                "id CHAR(32) PRIMARY KEY, user_id CHAR(32), is_pinned BOOLEAN,"
+                " updated_at DATETIME, pinned_at DATETIME)"
+            )
+        )
     engine.dispose()
 
     command.stamp(cfg, "0046_absence_handover")

@@ -1546,6 +1546,9 @@ def test_reopened_ticket_uses_a_fresh_escalation_window(client, db_session, inbo
 
 def test_escalation_sla_is_capped_below_ticket_expiration(client, db_session, inbox):
     db_session.query(Ticket).delete()
+    # Seeded holidays inside the window would shorten business time and hide
+    # the cap under test; this test is about the cap, not the holiday rule.
+    db_session.query(Holiday).delete()
     db_session.commit()
     db_session.add(SystemConfig(key="ticket_escalation_sla_hours", value="200"))
     db_session.commit()
