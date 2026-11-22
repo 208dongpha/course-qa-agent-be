@@ -561,6 +561,33 @@ def test_strict_validation_failure_emits_no_answer_token(monkeypatch) -> None:
     )
     assert [event for event, _ in events] == ["progress", "progress", "progress", "error"]
     assert not any(event in {"token", "citation", "done"} for event, _ in events)
+    assert events[-1][1]["message"] == strict_chat_service.STRICT_GENERATION_ERROR_MESSAGE
+
+
+def test_strict_model_failure_reports_model_unavailable_not_validation(monkeypatch) -> None:
+    user_id, session_id = _patch_common(monkeypatch, result=_result("full"))
+
+    async def fail(**_kwargs):
+        raise strict_sources_service.StrictSourcesModelError("Strict source model failed.")
+
+    monkeypatch.setattr(strict_sources_service, "generate_strict_sources_answer", fail)
+
+    events = _events(
+        asyncio.run(
+            _collect(
+                strict_chat_service.stream_chat(
+                    db=object(),
+                    message="What does photosynthesis do?",
+                    class_id=uuid.uuid4(),
+                    user_id=user_id,
+                    session_id=session_id,
+                )
+            )
+        )
+    )
+    assert [event for event, _ in events] == ["progress", "progress", "progress", "error"]
+    assert events[-1][1]["message"] == strict_chat_service.STRICT_MODEL_UNAVAILABLE_MESSAGE
+    assert events[-1][1]["message"] != strict_chat_service.STRICT_GENERATION_ERROR_MESSAGE
 
 
 def test_out_of_scope_gate_refuses_before_retrieval(monkeypatch) -> None:
