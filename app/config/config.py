@@ -338,6 +338,20 @@ class Settings(BaseSettings):
         default="models/gemini-3.5-flash-lite",
         validation_alias="CHAT_FALLBACK_MODEL",
     )
+    # AI-186: bounded retries for transient provider errors (429/500/503).
+    # Attempts include the first try; the wait cap bounds total backoff sleep.
+    llm_retry_max_attempts: int = Field(
+        default=3, ge=1, le=6, validation_alias="LLM_RETRY_MAX_ATTEMPTS"
+    )
+    llm_retry_base_seconds: float = Field(
+        default=0.5, ge=0.05, le=5.0, validation_alias="LLM_RETRY_BASE_SECONDS"
+    )
+    llm_retry_max_delay_seconds: float = Field(
+        default=4.0, ge=0.1, le=30.0, validation_alias="LLM_RETRY_MAX_DELAY_SECONDS"
+    )
+    llm_retry_max_wait_seconds: float = Field(
+        default=8.0, ge=0.0, le=60.0, validation_alias="LLM_RETRY_MAX_WAIT_SECONDS"
+    )
     # Follow-up rewriting has a larger budget than the one-token scope verdict:
     # a timed-out rewrite degrades an internet search into a bare fragment.
     chat_condense_timeout_seconds: float = Field(

@@ -459,6 +459,39 @@ def test_condense_question_stops_at_the_shared_deadline(monkeypatch) -> None:
     assert elapsed < 1
 
 
+def test_rewrite_budget_splits_between_primary_and_fallback(monkeypatch) -> None:
+    """AI-186 AC-04: the primary gets 60% of the remaining budget, the fallback the rest."""
+
+    timeouts: list[float] = []
+
+    async def failing_primary(*args, **kwargs):
+        timeouts.append(kwargs["timeout"])
+        raise RuntimeError("503 UNAVAILABLE")
+
+    async def fallback(*args, **kwargs):
+        timeouts.append(kwargs["timeout"])
+        return SimpleNamespace(content="standalone question")
+
+    monkeypatch.setattr(chat_context_service.settings, "chat_condense_timeout_seconds", 10.0)
+    # The primary call passes no model (the admin-configured one); the fallback
+    # passes CHAT_FALLBACK_MODEL explicitly.
+    monkeypatch.setattr(
+        chat_context_service.gateway,
+        "ainvoke_chat",
+        lambda *a, **k: failing_primary(*a, **k) if k.get("model") is None else fallback(*a, **k),
+    )
+
+    async def run() -> str:
+        deadline = asyncio.get_running_loop().time() + 10.0
+        return await chat_context_service._ainvoke_short([], None, deadline=deadline)
+
+    asyncio.run(run())
+
+    assert len(timeouts) == 2
+    assert timeouts[0] == pytest.approx(10.0 * chat_context_service.PRIMARY_BUDGET_SHARE, abs=0.2)
+    assert timeouts[1] > timeouts[0]
+
+
 def test_load_recent_exchanges_prefers_consumed_web_answer_for_same_turn(
     db_session: Session,
 ) -> None:

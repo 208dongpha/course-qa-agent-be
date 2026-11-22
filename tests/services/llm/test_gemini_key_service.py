@@ -191,6 +191,7 @@ def test_select_key_prefers_the_sticky_key(db_session):
     assert selected.id == high.id
     assert selected.id != low.id
 
+
 def test_mark_key_failure_disables_an_invalid_key(db_session):
     key = keys.create_key(db_session, name="Invalid", api_key="AIzaSyInvalid9999")
 
@@ -253,6 +254,7 @@ def test_env_key_is_used_only_when_no_database_key_is_available(db_session, monk
     assert resolved is not None
     assert resolved.key_id == stored.id
     assert resolved.api_key == "AIzaSyStored0000"
+
 
 async def _collect_stream(stream) -> list[str]:
     return [chunk async for chunk in stream]
@@ -317,16 +319,12 @@ def test_gateway_stops_after_the_first_key_when_auto_switch_is_off(db_session, m
     assert calls == ["AIzaSyFirst1111"]
 
 
-def test_gateway_restarts_on_the_next_key_after_a_mid_stream_limit(
-    db_session, monkeypatch
-):
+def test_gateway_does_not_restart_after_a_mid_stream_limit(db_session, monkeypatch):
+    """AI-186 AC-03: once a chunk reached the client, a retry would repeat it."""
+
     monkeypatch.setattr(settings, "google_api_key", None)
-    first = keys.create_key(
-        db_session, name="Partial", api_key="AIzaSyPartial3333", priority=1
-    )
-    second = keys.create_key(
-        db_session, name="Recovery", api_key="AIzaSyRecovery4444", priority=2
-    )
+    first = keys.create_key(db_session, name="Partial", api_key="AIzaSyPartial3333", priority=1)
+    keys.create_key(db_session, name="Recovery", api_key="AIzaSyRecovery4444", priority=2)
     calls: list[str] = []
 
     class FakeModel:
@@ -335,10 +333,38 @@ def test_gateway_restarts_on_the_next_key_after_a_mid_stream_limit(
 
         async def astream(self, messages):
             calls.append(self.api_key)
-            if self.api_key == "AIzaSyPartial3333":
-                yield SimpleNamespace(content="partial")
-                raise RuntimeError("429 RESOURCE_EXHAUSTED: per minute limit exceeded")
-            await asyncio.sleep(0.1)
+            yield SimpleNamespace(content="partial")
+            raise RuntimeError("429 RESOURCE_EXHAUSTED: per minute limit exceeded")
+
+    monkeypatch.setattr(
+        gateway,
+        "get_llm_model",
+        lambda *, model, api_key, temperature=None: FakeModel(api_key),
+    )
+
+    with pytest.raises(RuntimeError, match="429"):
+        asyncio.run(_collect_stream(gateway.astream_chat(db_session, ["hi"], model=MODEL)))
+
+    assert calls == ["AIzaSyPartial3333"]
+    assert first.cooldown_until is not None
+
+
+def test_gateway_rotates_before_the_first_chunk_without_a_restart(db_session, monkeypatch):
+    """A failure before any text is retried on the next key, invisibly to the client."""
+
+    monkeypatch.setattr(settings, "google_api_key", None)
+    keys.create_key(db_session, name="Broken", api_key="AIzaSyBroken5555", priority=1)
+    second = keys.create_key(db_session, name="Recovery", api_key="AIzaSyRecovery4444", priority=2)
+    calls: list[str] = []
+
+    class FakeModel:
+        def __init__(self, api_key: str) -> None:
+            self.api_key = api_key
+
+        async def astream(self, messages):
+            calls.append(self.api_key)
+            if self.api_key == "AIzaSyBroken5555":
+                raise RuntimeError("503 UNAVAILABLE: model overloaded")
             yield SimpleNamespace(content="complete answer")
 
     monkeypatch.setattr(
@@ -347,15 +373,10 @@ def test_gateway_restarts_on_the_next_key_after_a_mid_stream_limit(
         lambda *, model, api_key, temperature=None: FakeModel(api_key),
     )
 
-    chunks = asyncio.run(
-        _collect_stream(gateway.astream_chat(db_session, ["hi"], model=MODEL))
-    )
+    chunks = asyncio.run(_collect_stream(gateway.astream_chat(db_session, ["hi"], model=MODEL)))
 
-    assert chunks[0] == "partial"
-    assert isinstance(chunks[1], gateway.StreamRestart)
-    assert chunks[2:] == ["complete answer"]
-    assert calls == ["AIzaSyPartial3333", "AIzaSyRecovery4444"]
-    assert first.cooldown_until is not None
+    assert chunks == ["complete answer"]
+    assert calls == ["AIzaSyBroken5555", "AIzaSyRecovery4444"]
     assert second.last_used_at is not None
 
 
@@ -382,9 +403,7 @@ def test_gateway_raises_mid_stream_when_auto_switch_is_off(db_session, monkeypat
     )
 
     with pytest.raises(RuntimeError, match="429"):
-        asyncio.run(
-            _collect_stream(gateway.astream_chat(db_session, ["hi"], model=MODEL))
-        )
+        asyncio.run(_collect_stream(gateway.astream_chat(db_session, ["hi"], model=MODEL)))
 
     assert calls == ["AIzaSyPartial3333"]
 
