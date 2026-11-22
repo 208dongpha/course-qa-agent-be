@@ -12,6 +12,7 @@ import re
 import unicodedata
 import uuid
 
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.core.security import generate_password, hash_password
@@ -36,6 +37,10 @@ ROLE_ALIASES = {
 }
 # Roles that must be assigned to a class before they can log in (AC-03).
 ROLES_REQUIRING_CLASS = (ROLE_TRAINER, ROLE_TA)
+
+# A code collision means another request took the same suffix between our read
+# and our insert. One retry is enough for a race of two; a few more cost nothing.
+CODE_ALLOCATION_ATTEMPTS = 5
 
 
 class DomainError(ValueError):
@@ -173,13 +178,16 @@ def create_user(
     if db.query(User).filter(User.email == email_norm).first():
         raise DomainError(f"Email '{email_norm}' already exists — skipped.")
     # MSSV: only students carry one; blank means auto-generate INITIALS_NNNN.
+    # The duplicate check only applies to a code the caller supplied. A
+    # generated code is checked by the unique constraint at insert time, where
+    # a lost race can be retried; checking it here would reject the retry.
     code = normalize_student_code(student_code)
     if role == ROLE_STUDENT and code is None:
         code = generate_student_code(db, username)
     if code is not None:
         if role != ROLE_STUDENT:
             raise DomainError("Student code is only for student accounts.")
-        if db.query(User).filter(User.student_code == code).first():
+        if student_code is not None and db.query(User).filter(User.student_code == code).first():
             raise DomainError(f"Student code '{code}' already exists.")
     staff = normalize_staff_code(staff_code)
     if role != ROLE_STUDENT and staff is None:
@@ -187,7 +195,7 @@ def create_user(
     if staff is not None:
         if role == ROLE_STUDENT:
             raise DomainError("Staff code is only for staff accounts.")
-        if db.query(User).filter(User.staff_code == staff).first():
+        if staff_code is not None and db.query(User).filter(User.staff_code == staff).first():
             raise DomainError(f"Staff code '{staff}' already exists.")
     section = resolve_class(db, class_code)
     # AC-03: creation is allowed without a class so the first trainer can
@@ -197,16 +205,31 @@ def create_user(
     if role_row is None:
         raise DomainError(f"Role '{role}' is not seeded — run migrations/seeds first.")
     plain = password or generate_password()
-    user = User(
-        full_name=username.strip(),
-        email=email_norm,
-        role_id=role_row.id,
-        status="ACTIVE",
-        student_code=code,
-        staff_code=staff,
-    )
-    db.add(user)
-    db.flush()
+    # Two requests can read the same max(existing) and pick the same code. The
+    # unique constraint catches it; re-read and take the next free one instead
+    # of failing the account creation. The retry runs inside a savepoint so a
+    # caller's open transaction survives the failed insert.
+    for attempt in range(CODE_ALLOCATION_ATTEMPTS):
+        user = User(
+            full_name=username.strip(),
+            email=email_norm,
+            role_id=role_row.id,
+            status="ACTIVE",
+            student_code=code,
+            staff_code=staff,
+        )
+        try:
+            with db.begin_nested():
+                db.add(user)
+                db.flush()
+            break
+        except IntegrityError:
+            if attempt == CODE_ALLOCATION_ATTEMPTS - 1:
+                raise
+            if student_code is None and role == ROLE_STUDENT:
+                code = generate_student_code(db, username)
+            if staff_code is None and role != ROLE_STUDENT:
+                staff = generate_staff_code(db, username)
     db.add(Account(user_id=user.id, password_hash=hash_password(plain), is_active=True))
     db.flush()
     # Keep class <-> staff assignment consistent (AC-02: exactly one
