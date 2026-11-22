@@ -187,6 +187,40 @@ def test_auto_code_starts_after_the_highest_existing(db_session):
     )
 
 
+def test_concurrent_creation_never_duplicates_a_code(db_session, monkeypatch):
+    """A request that loses the race must retry, not fail.
+
+    Both callers read the same max(existing) before either inserts, so the
+    loser's insert hits the unique constraint. create_user re-reads and takes
+    the next free suffix instead of raising.
+    """
+    user_service.create_user(db_session, "Tran Van A", "race1@gmail.com", "student", None)
+
+    real_generate = user_service.generate_student_code
+    calls = {"n": 0}
+
+    def stale_then_real(db, name):
+        # First call inside the second create_user returns the code the other
+        # request already took; the retry gets the real next value.
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return "TVA_0001"
+        return real_generate(db, name)
+
+    monkeypatch.setattr(user_service, "generate_student_code", stale_then_real)
+
+    user_service.create_user(db_session, "Tran Van A", "race2@gmail.com", "student", None)
+
+    codes = {
+        u.email: u.student_code
+        for u in db_session.query(User).filter(User.email.like("race%")).all()
+    }
+    assert codes["race1@gmail.com"] == "TVA_0001"
+    assert codes["race2@gmail.com"] == "TVA_0002"
+    assert len(set(codes.values())) == 2
+    assert calls["n"] == 2, "the retry must have re-allocated a code"
+
+
 def test_generated_codes_fit_column_for_long_names(db_session):
     long_name = " ".join(["A"] * 16)
     for generator in (user_service.generate_student_code, user_service.generate_staff_code):
