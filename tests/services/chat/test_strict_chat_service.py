@@ -417,9 +417,15 @@ def test_out_of_scope_turn_expires_prior_pending_offer(monkeypatch) -> None:
     assert expired == [(user_id, session_id)]
 
 
-def test_partial_evidence_streams_supported_part_then_missing_scope_offer(monkeypatch) -> None:
-    offer = _fake_offer(scope_kind="missing")
-    user_id, session_id = _patch_common(monkeypatch, result=_result("partial"), offer=offer)
+def test_partial_evidence_streams_supported_part_without_a_web_offer(monkeypatch) -> None:
+    user_id, session_id = _patch_common(monkeypatch, result=_result("partial"))
+
+    def must_not_create_offer(*_args, **_kwargs):
+        raise AssertionError("A partial answer must not create a web-search offer")
+
+    monkeypatch.setattr(
+        web_consent_service, "create_offer_for_result", must_not_create_offer
+    )
 
     events = _events(
         asyncio.run(
@@ -434,12 +440,9 @@ def test_partial_evidence_streams_supported_part_then_missing_scope_offer(monkey
             )
         )
     )
-    consent = [data for event, data in events if event == "consent"]
-    assert len(consent) == 1
-    assert consent[0]["scope_kind"] == "missing"
-    assert consent[0]["query_scope"] == ["who discovered it?"]
+    assert not any(event == "consent" for event, _data in events)
     assert events[-1][1]["strict_status"] == "partial"
-    assert events[-1][1]["consent_offer_id"] == str(offer.id)
+    assert events[-1][1]["consent_offer_id"] is None
     assert all("who discovered" not in data.get("text", "") for event, data in events if event == "token")
 
 
@@ -449,39 +452,17 @@ def test_partial_conflict_is_warned_with_both_sides_and_citations(monkeypatch) -
         score=0.8,
         metadata={"document_id": "doc-bio-2", "file_name": "bio-2.pdf", "page_number": 4},
     )
-    conflict_citations = [
-        {
-            "index": 1,
-            "kind": "curriculum",
-            "title": "bio.pdf",
-            "url": None,
-            "snippet": "source one",
-            "document_id": "doc-bio",
-            "page": 1,
-            "indexes": [1],
-            "highlights": [],
-        },
-        {
-            "index": 2,
-            "kind": "curriculum",
-            "title": "bio-2.pdf",
-            "url": None,
-            "snippet": "source two",
-            "document_id": "doc-bio-2",
-            "page": 4,
-            "indexes": [2],
-            "highlights": [],
-        },
-    ]
-    offer = _fake_offer(
-        conflict_note="Source 1 says early; source 2 says much later.",
-        conflict_citations=conflict_citations,
-    )
     user_id, session_id = _patch_common(
         monkeypatch,
         result=_conflict_result(),
-        offer=offer,
         chunks=(_chunk(), second_chunk),
+    )
+
+    def must_not_create_offer(*_args, **_kwargs):
+        raise AssertionError("A partial conflict must not create a web-search offer")
+
+    monkeypatch.setattr(
+        web_consent_service, "create_offer_for_result", must_not_create_offer
     )
 
     events = _events(
@@ -501,9 +482,8 @@ def test_partial_conflict_is_warned_with_both_sides_and_citations(monkeypatch) -
     assert "Source conflict warning" in token_text
     assert "Source 1 says early" in token_text
     assert {data["index"] for event, data in events if event == "citation"} == {1, 2}
-    consent = next(data for event, data in events if event == "consent")
-    assert "Source 1 says early" in consent["conflict_note"]
-    assert {citation["index"] for citation in consent["conflict_citations"]} == {1, 2}
+    assert not any(event == "consent" for event, _data in events)
+    assert events[-1][1]["consent_offer_id"] is None
 
 
 def test_none_asks_for_the_full_question_scope_and_never_searches(monkeypatch) -> None:
@@ -531,6 +511,7 @@ def test_none_asks_for_the_full_question_scope_and_never_searches(monkeypatch) -
         )
     )
     assert any(event == "consent" and data["scope_kind"] == "full" for event, data in events)
+    assert events[-1][1]["consent_offer_id"] == str(offer.id)
     assert not any(event == "citation" for event, _ in events)
     combined = "".join(data["text"] for event, data in events if event == "token")
     assert combined == strict_chat_service.NO_COURSE_EVIDENCE_MESSAGE
