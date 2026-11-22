@@ -103,7 +103,7 @@ def _assert_email_outbox_migrated(url: str, message_id: str) -> None:
     engine = sa.create_engine(url)
     with engine.connect() as conn:
         version = conn.execute(sa.text("SELECT version_num FROM alembic_version")).scalar_one()
-        assert version == HEAD_REVISION
+        assert version == EMAIL_MERGE_REVISION
         columns = {column["name"] for column in sa.inspect(conn).get_columns("email_outbox")}
         assert {"last_attempt_at", "failed_at"} <= columns
         preserved = conn.execute(
@@ -126,13 +126,15 @@ def test_upgrade_from_legacy_syllabus_revision_preserves_data(tmp_path):
     # Reach the revision already applied in the real database, then apply the
     # upstream AI-140 branch and the final merge.
     command.upgrade(cfg, SYLLABUS_MERGE_REVISION)
-    command.upgrade(cfg, "head")
-    command.upgrade(cfg, "head")
+    # The historical branch fixture covers the merges through 0052. Later
+    # migrations use PostgreSQL-specific SQL and are exercised below.
+    command.upgrade(cfg, EMAIL_MERGE_REVISION)
+    command.upgrade(cfg, EMAIL_MERGE_REVISION)
 
     engine = sa.create_engine(url)
     with engine.connect() as conn:
         version = conn.execute(sa.text("SELECT version_num FROM alembic_version")).scalar_one()
-        assert version == HEAD_REVISION
+        assert version == EMAIL_MERGE_REVISION
 
         unit = conn.execute(
             sa.text("SELECT unit_title, content FROM syllabus_draft_unit WHERE id = :id"),
@@ -169,7 +171,7 @@ def test_upgrade_from_legacy_syllabus_revision_preserves_data(tmp_path):
 def test_fresh_branch_point_upgrade_reaches_single_merge_head(tmp_path):
     """A fresh database from the shared branch point reaches both features."""
     cfg, url = _prepare_branch_point(tmp_path, "fresh_branch.db")
-    command.upgrade(cfg, "head")
+    command.upgrade(cfg, EMAIL_MERGE_REVISION)
 
     script = ScriptDirectory.from_config(cfg)
     assert script.get_heads() == [HEAD_REVISION]
@@ -179,7 +181,7 @@ def test_fresh_branch_point_upgrade_reaches_single_merge_head(tmp_path):
     assert {"syllabus_draft_unit", "leave_request", "trainer_day_status"} <= tables
     with engine.connect() as conn:
         version = conn.execute(sa.text("SELECT version_num FROM alembic_version")).scalar_one()
-    assert version == HEAD_REVISION
+    assert version == EMAIL_MERGE_REVISION
     engine.dispose()
 
 
@@ -193,12 +195,12 @@ def test_upgrade_from_upstream_absence_head_adds_syllabus_schema(tmp_path):
     assert {"leave_request", "trainer_day_status"} <= pre_upgrade_tables
     engine.dispose()
 
-    command.upgrade(cfg, "head")
+    command.upgrade(cfg, EMAIL_MERGE_REVISION)
 
     engine = sa.create_engine(url)
     with engine.connect() as conn:
         version = conn.execute(sa.text("SELECT version_num FROM alembic_version")).scalar_one()
-        assert version == HEAD_REVISION
+        assert version == EMAIL_MERGE_REVISION
         document_columns = {
             column["name"] for column in sa.inspect(conn).get_columns("document")
         }
@@ -222,7 +224,7 @@ def test_upgrade_from_ai194_consent_head_applies_email_outbox_columns(tmp_path):
     message_id = _create_email_outbox_with_sentinel(engine)
     engine.dispose()
 
-    command.upgrade(cfg, "head")
+    command.upgrade(cfg, EMAIL_MERGE_REVISION)
 
     _assert_email_outbox_migrated(url, message_id)
 
@@ -237,9 +239,41 @@ def test_upgrade_from_upstream_email_head_reaches_merge_head(tmp_path):
     engine.dispose()
 
     command.upgrade(cfg, EMAIL_OUTBOX_REVISION)
-    command.upgrade(cfg, "head")
+    command.upgrade(cfg, EMAIL_MERGE_REVISION)
 
     _assert_email_outbox_migrated(url, message_id)
+
+
+def test_email_merge_upgrades_to_current_head_on_postgres(postgres_engine):
+    """Exercise the PostgreSQL-specific taxonomy and pagination revisions after 0052."""
+    cfg = Config("alembic.ini")
+    url = postgres_engine.url.render_as_string(hide_password=False)
+    cfg.set_main_option("sqlalchemy.url", url.replace("%", "%%"))
+
+    # Reuse the historical skill migration to build its real constraints and indexes.
+    with postgres_engine.begin() as conn:
+        for ddl in (
+            "CREATE TABLE class (id UUID PRIMARY KEY)",
+            "CREATE TABLE quiz (id UUID PRIMARY KEY, class_id UUID)",
+            "CREATE TABLE quiz_question (id UUID PRIMARY KEY, quiz_id UUID, difficulty TEXT)",
+            "CREATE TABLE quiz_attempt (id UUID PRIMARY KEY)",
+            (
+                "CREATE TABLE chat_session (id UUID PRIMARY KEY, user_id UUID, is_pinned BOOLEAN, "
+                "updated_at TIMESTAMPTZ, pinned_at TIMESTAMPTZ)"
+            ),
+        ):
+            conn.execute(sa.text(ddl))
+    command.stamp(cfg, "0040_quiz_availability")
+    command.upgrade(cfg, "0041_skill_taxonomy")
+    command.stamp(cfg, EMAIL_MERGE_REVISION)
+    command.upgrade(cfg, "head")
+    command.upgrade(cfg, "head")
+
+    with postgres_engine.connect() as conn:
+        assert conn.scalar(sa.text("SELECT version_num FROM alembic_version")) == HEAD_REVISION
+        assert conn.scalar(sa.text("SELECT count(*) FROM skill_group")) > 0
+        indexes = {index["name"] for index in sa.inspect(conn).get_indexes("chat_session")}
+        assert {"ix_chat_session_user_pinned_updated", "ix_chat_session_user_pinned_pinned_at"} <= indexes
 
 
 def test_graph_is_a_single_merge_head():

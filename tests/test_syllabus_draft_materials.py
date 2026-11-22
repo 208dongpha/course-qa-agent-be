@@ -968,7 +968,7 @@ def test_migration_merge_upgrade_and_downgrade(tmp_path):
     engine.dispose()
 
     command.stamp(cfg, "0046_absence_handover")
-    command.upgrade(cfg, "head")
+    command.upgrade(cfg, "0048_merge_syllabus_admin_leave")
 
     engine = create_engine(f"sqlite:///{test_db}")
     tables = set(inspect(engine).get_table_names())
