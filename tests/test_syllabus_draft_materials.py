@@ -112,6 +112,7 @@ def _upload(
     *,
     syllabus_document_id: str | None = None,
     unit_number: int | None = None,
+    replace: bool = False,
 ):
     data = {"class_id": str(class_id)}
     if syllabus_document_id is not None:
@@ -120,14 +121,15 @@ def _upload(
         data["unit_number"] = str(unit_number)
     return client.post(
         "/api/documents/",
+        params={"replace": replace},
         files=[("files", (name, content.encode(), "text/markdown"))],
         data=data,
         headers=headers,
     )
 
 
-def _upload_syllabus(client, headers, class_id, name: str = "Syllabus_AI166.md"):
-    response = _upload(client, headers, class_id, name, SYLLABUS_MARKDOWN)
+def _upload_syllabus(client, headers, class_id, name: str = "Syllabus_AI166.md", *, replace=False):
+    response = _upload(client, headers, class_id, name, SYLLABUS_MARKDOWN, replace=replace)
     assert response.status_code == 201, response.text
     result = response.json()["uploaded"][0]
     assert result["error"] is None, result
@@ -244,6 +246,14 @@ def test_material_upload_links_units_and_rejects_invalid_targets(client, db_sess
     material = db_session.get(Document, uuid.UUID(first["document"]["id"]))
     assert material.syllabus_document_id == uuid.UUID(draft["id"])
     assert material.syllabus_unit_number == 1
+
+    duplicate = _upload(
+        client, headers, clazz.id, "NOTES.md", "Changed content",
+        syllabus_document_id=draft["id"], unit_number=2,
+    ).json()["uploaded"][0]
+    assert duplicate["duplicate"]
+    assert duplicate["document"]["id"] == str(material.id)
+    assert duplicate["document"]["syllabus_unit_number"] == 1
 
     # Multiple materials per unit are allowed.
     second = _upload(
@@ -872,7 +882,7 @@ def test_reupload_draft_keeps_active_units_and_latest_preview(client, db_session
     )
 
     first = _upload_syllabus(client, headers, clazz.id, "Syllabus_Reupload.md")
-    second = _upload_syllabus(client, headers, clazz.id, "Syllabus_Reupload.md")
+    second = _upload_syllabus(client, headers, clazz.id, "Syllabus_Reupload.md", replace=True)
     assert first["id"] != second["id"]
 
     _, _, active_units = document_service.get_class_syllabus_roadmap(

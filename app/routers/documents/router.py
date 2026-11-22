@@ -6,6 +6,7 @@ class scope resolves from ``course``/``class`` tables.
 """
 
 import uuid
+from contextlib import ExitStack
 from pathlib import Path
 
 from fastapi import (
@@ -129,23 +130,48 @@ def classes_mine(
 
 
 @router.post("/", response_model=DocumentUploadResponse, status_code=201)
-async def upload_documents(
+def upload_documents(
     files: list[UploadFile] = File(...),
     class_id: str = Form(...),
     syllabus_document_id: str | None = Form(default=None),
     unit_number: int | None = Form(default=None),
     force: bool = Query(default=False),
+    replace: bool = Query(default=False),
     user: User = Depends(require_trainer),
     db: Session = Depends(get_db),
 ) -> DocumentUploadResponse:
     """Multi-file material upload (Upload AC-04); each file validated (AC-06).
 
-    AI-39 AC-03: a repeated file name creates a pending next version; the
-    prior version stays active until the replacement is approved and indexed.
+    AI-181: a repeated name returns the existing document. Explicit replacement
+    creates a pending next version until approval and indexing (AI-39).
 
     AI-166: optional ``syllabus_document_id`` + ``unit_number`` attach the
     material to one unit of a draft or approved syllabus in the same class.
     """
+    # Existing document helpers commit independently. Bind them to one outer
+    # transaction so no provisional row is visible while the batch is parsed.
+    with ExitStack() as stored_files:
+        with Session(
+            bind=db.connection(), join_transaction_mode="rollback_only", expire_on_commit=False
+        ) as batch:
+            try:
+                response = _upload_batch(
+                    batch, user, files, class_id, syllabus_document_id, unit_number,
+                    replace, stored_files,
+                )
+                db.commit()
+            except Exception:
+                db.rollback()
+                raise
+        stored_files.pop_all()
+    return response
+
+
+def _upload_batch(
+    db: Session, user: User, files: list[UploadFile], class_id: str,
+    syllabus_document_id: str | None, unit_number: int | None,
+    replace: bool, stored_files: ExitStack,
+) -> DocumentUploadResponse:
     if unit_number is not None and syllabus_document_id is None:
         raise HTTPException(
             status_code=400,
@@ -180,24 +206,30 @@ async def upload_documents(
     prepared: list[dict] = []
     batch_syllabi: list[Document] = []
     for upload in files:
-        content = await upload.read()
         name = upload.filename or "unnamed"
         if target_error is not None:
             prepared.append({"name": name, "error": target_error})
             continue
         try:
-            record = document_service.create_document(db, name, content, class_id, user)
-        except ValueError as exc:
+            record, duplicate = document_service.create_or_reuse_document(
+                db, name, upload.file.read, class_id, user, replace=replace
+            )
+        except document_service.UploadValidationError as exc:
             prepared.append({"name": name, "error": str(exc)})
             continue
 
+        if duplicate:
+            prepared.append({"name": name, "existing": record})
+            continue
+
+        stored_files.callback(Path(record.storage_path).unlink, missing_ok=True)
         doc_text = ""
         try:
             loaded = ingestion_service._load_document(document_service.document_path(record))
             doc_text = loaded.get("markdown", "")
         except Exception:  # noqa: BLE001 - parser failures surface as warnings/errors
             doc_text = ""
-        uploaded_is_syllabus = is_syllabus_document(name, doc_text)
+        uploaded_is_syllabus = is_syllabus_document(record.file_name, doc_text)
 
         if target is not None and uploaded_is_syllabus:
             document_service.delete_document(db, record)
@@ -236,10 +268,6 @@ async def upload_documents(
     selected_target = target
     if selected_target is None and target_error is None:
         if len(batch_syllabi) > 1:
-            for entry in prepared:
-                record = entry.get("record")
-                if record is not None:
-                    document_service.delete_document(db, record)
             raise HTTPException(
                 status_code=400,
                 detail=(
@@ -277,7 +305,8 @@ async def upload_documents(
             results.append(
                 DocumentUploadResult(
                     file_name=entry["name"],
-                    document=_record_to_read(db, entry["record"]),
+                    duplicate="existing" in entry,
+                    document=_record_to_read(db, entry.get("existing") or entry["record"]),
                 )
             )
     return DocumentUploadResponse(uploaded=results)

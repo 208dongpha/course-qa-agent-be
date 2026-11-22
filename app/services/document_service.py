@@ -12,6 +12,7 @@ the row and re-indexes while the superseded version stops answering.
 
 import logging
 import uuid
+from collections.abc import Callable
 from pathlib import Path
 
 from sqlalchemy import func, or_
@@ -62,6 +63,10 @@ VALID_STATUSES = frozenset(
 # Statuses whose chunks can exist in Qdrant; delete/replace must purge them.
 # ``failed`` is included because a failed retry can leave partial vectors behind.
 VECTOR_BACKED_STATUSES = frozenset({STATUS_PROCESSING, STATUS_INDEXED, STATUS_FAILED})
+
+
+class UploadValidationError(ValueError):
+    """A file can be rejected while other files in the batch are accepted."""
 
 
 class VectorPurgeError(RuntimeError):
@@ -146,7 +151,34 @@ def validate_upload(
     db: Session, file_name: str, content: bytes, class_id: uuid.UUID | str, user: User
 ) -> tuple[str, str, int, uuid.UUID] | str:
     """Validate one file. Returns (extension, mime, size, class_uuid) or an error."""
-    lowered = file_name.lower()
+    scope = _upload_class(db, class_id, user)
+    if isinstance(scope, str):
+        return scope
+    return _validate_file(file_name, content, scope)
+
+
+def _upload_class(
+    db: Session, class_id: uuid.UUID | str, user: User, *, lock: bool = False
+) -> uuid.UUID | str:
+    try:
+        class_uuid = uuid.UUID(str(class_id))
+    except (TypeError, ValueError, AttributeError):
+        return f"Class '{class_id}' does not exist (admin creates classes)."
+    query = db.query(Class.id).filter(Class.id == class_uuid)
+    if lock:
+        query = query.with_for_update()
+    clazz = query.first()
+    if clazz is None:
+        return f"Class '{class_id}' does not exist (admin creates classes)."
+    if class_uuid not in set(my_class_ids(db, user)):
+        return "Class is not assigned to you."
+    return class_uuid
+
+
+def _validate_file(
+    file_name: str, content: bytes, class_uuid: uuid.UUID,
+) -> tuple[str, str, int, uuid.UUID] | str:
+    lowered = file_name.strip().lower()
     dot = lowered.rfind(".")
     extension = lowered[dot:] if dot != -1 else ""
     if extension not in ACCEPTED_EXTENSIONS:
@@ -155,19 +187,22 @@ def validate_upload(
     size = len(content)
     if size > MAX_FILE_SIZE_BYTES:
         return f"File '{file_name}' exceeds 100MB per file."
-    try:
-        class_uuid = uuid.UUID(str(class_id))
-    except (TypeError, ValueError, AttributeError):
-        return f"Class '{class_id}' does not exist (admin creates classes)."
-    clazz = db.query(Class).filter(Class.id == class_uuid).first()
-    if clazz is None:
-        return f"Class '{class_id}' does not exist (admin creates classes)."
-    if class_uuid not in set(my_class_ids(db, user)):
-        return "Class is not assigned to you."
     mismatch = detect_content_kind(extension, content)
     if mismatch is not None:
         return f"File '{file_name}' rejected: {mismatch}."
     return extension, ACCEPTED_EXTENSIONS[extension], size, class_uuid
+
+
+# Characters removed by Python str.strip(), shared with SQL trim on legacy names.
+_FILENAME_WHITESPACE = (
+    " \t\n\r\v\f\x1c\x1d\x1e\x1f\x85\xa0\u1680"
+    + "".join(chr(code) for code in range(0x2000, 0x200B))
+    + "\u2028\u2029\u202f\u205f\u3000"
+)
+
+
+def _same_version_name(file_name: str):
+    return func.lower(func.trim(Document.file_name, _FILENAME_WHITESPACE)) == file_name.strip().lower()
 
 
 def latest_version(db: Session, class_id: uuid.UUID | str, file_name: str) -> Document | None:
@@ -180,14 +215,13 @@ def latest_version(db: Session, class_id: uuid.UUID | str, file_name: str) -> Do
         class_uuid = uuid.UUID(str(class_id))
     except (TypeError, ValueError, AttributeError):
         return None
-    needle = file_name.strip().lower()
-    if not needle:
+    if not file_name.strip():
         return None
     return (
         db.query(Document)
         .filter(
             Document.class_id == class_uuid,
-            func.lower(Document.file_name) == needle,
+            _same_version_name(file_name),
         )
         .order_by(Document.version.desc(), Document.created_at.desc())
         .first()
@@ -364,18 +398,33 @@ def clone_documents_to_class(
 def create_document(
     db: Session, file_name: str, content: bytes, class_id: uuid.UUID | str, user: User
 ) -> Document:
-    """Persist an already-validated upload.
+    """Create a pending version for callers explicitly creating a document."""
+    record, _ = create_or_reuse_document(db, file_name, lambda: content, class_id, user, replace=True)
+    return record
 
-    Upload AC-02: every upload starts ``pending`` for trainer approval.
-    AI-39 AC-03: a repeated file name creates the next version. The prior
-    version remains available until the approved replacement indexes.
-    """
-    validated = validate_upload(db, file_name, content, class_id, user)
-    if isinstance(validated, str):
-        raise ValueError(validated)  # noqa: TRY004 - validation failure, not a type error
-    extension, mime, size, class_uuid = validated
-    name = file_name.strip() or file_name
+
+def create_or_reuse_document(
+    db: Session,
+    file_name: str,
+    read_content: Callable[[], bytes],
+    class_id: uuid.UUID | str,
+    user: User,
+    *,
+    replace: bool,
+) -> tuple[Document, bool]:
+    """Serialize version allocation and duplicate detection on the class row."""
+    class_uuid = _upload_class(db, class_id, user, lock=True)
+    if isinstance(class_uuid, str):
+        raise UploadValidationError(class_uuid)
+    name = file_name.strip()
     previous = latest_version(db, class_uuid, name)
+    if previous is not None and not replace:
+        return previous, True
+    content = read_content()
+    validated = _validate_file(name, content, class_uuid)
+    if isinstance(validated, str):
+        raise UploadValidationError(validated)
+    extension, mime, size, _ = validated
     document_id = uuid.uuid4()
     stored_path: Path | None = None
     try:
@@ -405,7 +454,7 @@ def create_document(
                 )
         raise
     db.refresh(record)
-    return record
+    return record, False
 
 
 def supersede_older_versions(db: Session, record: Document) -> int:
@@ -414,7 +463,7 @@ def supersede_older_versions(db: Session, record: Document) -> int:
         db.query(Document)
         .filter(
             Document.class_id == record.class_id,
-            func.lower(Document.file_name) == record.file_name.strip().lower(),
+            _same_version_name(record.file_name),
             Document.version < record.version,
             Document.status != STATUS_REPLACED,
         )
@@ -424,7 +473,7 @@ def supersede_older_versions(db: Session, record: Document) -> int:
         db.query(Document.id)
         .filter(
             Document.class_id == record.class_id,
-            func.lower(Document.file_name) == record.file_name.strip().lower(),
+            _same_version_name(record.file_name),
             Document.version > record.version,
             Document.status == STATUS_INDEXED,
         )
