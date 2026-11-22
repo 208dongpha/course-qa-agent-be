@@ -26,6 +26,8 @@ docker-compose.override.yml
 .impeccable
 .DS_Store
 Thumbs.db
+graphify-out/
+AGENTS.md
 
 # Local scratch for eval runs
 .eval-scratch/
