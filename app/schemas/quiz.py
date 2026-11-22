@@ -112,6 +112,7 @@ class QuizQuestionBase(BaseModel):
     points: float = Field(default=1.0, gt=0)
     difficulty: SkillLevel = "NO_EXPERIENCE"
     order_index: int = 0
+    skill_id: uuid.UUID | None = None
     rubric: str | None = None
     source_reference: str | None = None
 
@@ -185,6 +186,8 @@ class QuizQuestionTeacherRead(QuizQuestionBase):
     model_config = ConfigDict(from_attributes=True)
 
     id: uuid.UUID
+    skill_code: str | None = None
+    skill_name: str | None = None
     explanation: str | None = None
     grading_config: dict[str, Any] | None = None
     confidence: float | None = None
@@ -222,6 +225,9 @@ class QuizQuestionStudentResultRead(BaseModel):
     points: float
     difficulty: BloomLevel
     order_index: int
+    skill_id: uuid.UUID | None = None
+    skill_code: str | None = None
+    skill_name: str | None = None
     explanation: str | None = None
     rubric: str | None = None
     source_reference: str | None = None
@@ -236,9 +242,9 @@ class QuizQuestionStudentResultRead(BaseModel):
 class QuizBase(BaseModel):
     title: str = Field(min_length=1, max_length=255)
     description: str | None = None
-    time_limit_minutes: int | None = Field(default=None, gt=0)
+    time_limit_minutes: int | None = Field(default=45, gt=0)
     passing_score: float | None = Field(default=None, ge=0)
-    passing_percentage: float = Field(default=50.0, ge=0, le=100)
+    passing_percentage: float = Field(default=70.0, ge=0, le=100)
     # AI-153: NULL window bounds mean "no bound"; NULL max_attempts is unlimited.
     opens_at: datetime | None = None
     closes_at: datetime | None = None
@@ -748,8 +754,9 @@ class BlueprintSkillCell(BaseModel):
 class QuizGenerateBlueprintRequest(BaseModel):
     title: str = Field(min_length=1, max_length=255)
     description: str | None = None
-    time_limit_minutes: int | None = Field(default=None, gt=0)
+    time_limit_minutes: int | None = Field(default=45, gt=0)
     passing_score: float | None = Field(default=None, ge=0)
+    passing_percentage: float = Field(default=70.0, ge=0, le=100)
     opens_at: datetime | None = None
     closes_at: datetime | None = None
     max_attempts: int | None = Field(default=1, gt=0)
@@ -759,6 +766,8 @@ class QuizGenerateBlueprintRequest(BaseModel):
     )
     questions_per_level: int = Field(default=3, ge=1, le=20)
     custom_distribution: list[BlueprintSkillCell] | None = None
+    question_types: list[QuestionType] | None = None
+    type_distribution: dict[str, int] | None = None
     auto_generate_missing: bool = True
     document_ids: list[uuid.UUID] = Field(default_factory=list)
     shuffle_questions: bool = True
@@ -796,3 +805,4 @@ class BlueprintAvailabilityResponse(BaseModel):
     class_id: uuid.UUID
     cells: list[BlueprintCellAvailability]
     total_bank_questions: int
+    bank_type_counts: dict[str, int] = Field(default_factory=dict)

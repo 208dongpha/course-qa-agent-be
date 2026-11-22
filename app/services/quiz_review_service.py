@@ -7,7 +7,8 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
-from sqlalchemy.orm import Session
+from sqlalchemy import select
+from sqlalchemy.orm import Session, selectinload
 
 from app.models.quiz import Quiz, QuizOption, QuizQuestion
 from app.models.user import User
@@ -32,10 +33,14 @@ class QuizStateError(ValueError):
 
 def get_quiz(db: Session, class_id: uuid.UUID, quiz_id: uuid.UUID) -> Quiz | None:
     """Fetch a quiz only when it belongs to ``class_id``."""
-    quiz = db.get(Quiz, quiz_id)
-    if quiz is None or quiz.class_id != class_id:
-        return None
-    return quiz
+    return db.scalar(
+        select(Quiz)
+        .where(Quiz.id == quiz_id, Quiz.class_id == class_id)
+        .options(
+            selectinload(Quiz.questions).selectinload(QuizQuestion.options),
+            selectinload(Quiz.questions).selectinload(QuizQuestion.skill),
+        )
+    )
 
 
 def get_question(quiz: Quiz, question_id: uuid.UUID) -> QuizQuestion | None:

@@ -19,12 +19,11 @@ from sqlalchemy.orm import Session, selectinload
 
 from app.models.course import Class
 from app.models.question_bank import BankQuestion
-from app.models.quiz import BLOOM_LEVELS, Quiz, QuizOption, QuizQuestion
+from app.models.quiz import Quiz, QuizOption, QuizQuestion
 from app.models.skill import Skill
 from app.models.user import User
 from app.schemas.question_bank import DocumentQuestionGenRequest
 from app.schemas.quiz import (
-    LEVEL_NORMALIZATION,
     BlueprintAvailabilityResponse,
     BlueprintCellAvailability,
     BlueprintSkillCell,
@@ -45,6 +44,25 @@ from app.services.quiz_validation import (
 from app.services.skill_taxonomy_service import evaluate_skill_taxonomy
 
 logger = logging.getLogger(__name__)
+
+EQUIVALENT_DIFFICULTIES: dict[str, set[str]] = {
+    "REMEMBER": {"REMEMBER", "NOVICE", "NO_EXPERIENCE"},
+    "NO_EXPERIENCE": {"REMEMBER", "NOVICE", "NO_EXPERIENCE"},
+    "NOVICE": {"REMEMBER", "NOVICE", "NO_EXPERIENCE"},
+    "UNDERSTAND": {"UNDERSTAND", "BEGINNER", "BASIC"},
+    "BASIC": {"UNDERSTAND", "BEGINNER", "BASIC"},
+    "BEGINNER": {"UNDERSTAND", "BEGINNER", "BASIC"},
+    "APPLY": {"APPLY", "COMPETENT", "INTERMEDIATE"},
+    "INTERMEDIATE": {"APPLY", "COMPETENT", "INTERMEDIATE"},
+    "COMPETENT": {"APPLY", "COMPETENT", "INTERMEDIATE"},
+    "ANALYZE": {"ANALYZE", "PROFICIENT", "ADVANCED", "MASTER", "EXPERT"},
+    "ADVANCED": {"ANALYZE", "PROFICIENT", "ADVANCED"},
+    "PROFICIENT": {"ANALYZE", "PROFICIENT", "ADVANCED"},
+    "EXPERT": {"EXPERT", "MASTER", "ANALYZE"},
+    "MASTER": {"EXPERT", "MASTER", "ANALYZE"},
+}
+
+BLOOM_TAXONOMY_LEVELS = ("REMEMBER", "UNDERSTAND", "APPLY", "ANALYZE")
 
 
 def get_blueprint_availability(db: Session, class_id: uuid.UUID) -> BlueprintAvailabilityResponse:
@@ -75,22 +93,27 @@ def get_blueprint_availability(db: Session, class_id: uuid.UUID) -> BlueprintAva
         .group_by(BankQuestion.skill_id, BankQuestion.difficulty)
     )
     counts_rows = db.execute(counts_query).all()
-    # Rows written before AI-160 still carry Dreyfus names (NOVICE, BEGINNER, ...);
-    # map them onto the standard levels the blueprint cells use, or they count as zero.
-    counts_map: dict[tuple[uuid.UUID, str], int] = {}
+    raw_counts: dict[tuple[uuid.UUID, str], int] = {}
     for skill_id, difficulty, count in counts_rows:
-        level = LEVEL_NORMALIZATION.get(str(difficulty).upper(), str(difficulty).upper())
-        key = (skill_id, level)
-        counts_map[key] = counts_map.get(key, 0) + count
+        raw_counts[(skill_id, str(difficulty).upper())] = count
+
+    levels_to_report = [
+        "REMEMBER",
+        "UNDERSTAND",
+        "APPLY",
+        "ANALYZE",
+        "NO_EXPERIENCE",
+        "BASIC",
+        "INTERMEDIATE",
+        "ADVANCED",
+        "EXPERT",
+    ]
 
     cells: list[BlueprintCellAvailability] = []
-    total_bank = 0
-    levels = list(BLOOM_LEVELS)
-
     for skill in skills:
-        for lvl in levels:
-            c = counts_map.get((skill.id, lvl), 0)
-            total_bank += c
+        for lvl in levels_to_report:
+            equiv = EQUIVALENT_DIFFICULTIES.get(lvl, {lvl})
+            c = sum(raw_counts.get((skill.id, d.upper()), 0) for d in equiv)
             cells.append(
                 BlueprintCellAvailability(
                     skill_id=skill.id,
@@ -101,10 +124,26 @@ def get_blueprint_availability(db: Session, class_id: uuid.UUID) -> BlueprintAva
                 )
             )
 
+    total_bank = db.scalar(
+        select(func.count(BankQuestion.id)).where(BankQuestion.class_id == class_id)
+    ) or 0
+
+    type_counts_query = (
+        select(
+            BankQuestion.question_type,
+            func.count(BankQuestion.id),
+        )
+        .where(BankQuestion.class_id == class_id)
+        .group_by(BankQuestion.question_type)
+    )
+    type_counts_rows = db.execute(type_counts_query).all()
+    bank_type_counts = {str(t).upper(): count for t, count in type_counts_rows if t}
+
     return BlueprintAvailabilityResponse(
         class_id=class_id,
         cells=cells,
         total_bank_questions=total_bank,
+        bank_type_counts=bank_type_counts,
     )
 
 
@@ -192,7 +231,9 @@ def _matches_cell(bank_question: Any, *, class_id: uuid.UUID, cell: BlueprintSki
     if getattr(bank_question, "skill_id", None) != cell.skill_id:
         return False
     difficulty = str(getattr(bank_question, "difficulty", "") or "").upper()
-    return difficulty == str(cell.difficulty).upper()
+    cell_diff = str(cell.difficulty).upper()
+    equiv = EQUIVALENT_DIFFICULTIES.get(cell_diff, {cell_diff})
+    return difficulty in equiv or difficulty == cell_diff
 
 
 def _collect_cell_questions(
@@ -211,8 +252,12 @@ def _collect_cell_questions(
     difficulty = str(cell.difficulty).upper()
     cell_questions: list[_ValidatedQuestion] = []
 
-    def validate(candidates: list[tuple[GeneratedQuestion, list[str]]], remaining: int) -> None:
-        if not candidates:
+    def validate(
+        candidates: list[tuple[GeneratedQuestion, list[str]]],
+        remaining: int,
+        relax_type_quota: bool = False,
+    ) -> None:
+        if not candidates or len(cell_questions) >= needed:
             return
         spec = ValidationSpec(total_questions=remaining)
         existing = [item.payload for item in accepted] + [
@@ -226,6 +271,16 @@ def _collect_cell_questions(
         for outcome, (_, source_flags) in zip(result.results, candidates, strict=True):
             if not outcome.accepted or outcome.question is None:
                 continue
+            if req.type_distribution and not relax_type_quota and req.auto_generate_missing:
+                qtype = str(getattr(outcome.question, "question_type", "") or "").upper()
+                target_quota = req.type_distribution.get(qtype, 0)
+                curr_count = sum(
+                    1
+                    for q in list(accepted) + list(cell_questions)
+                    if str(getattr(q.payload, "question_type", "") or "").upper() == qtype
+                )
+                if curr_count >= target_quota:
+                    continue
             flags = list(dict.fromkeys([*source_flags, *outcome.flags]))
             cell_questions.append(
                 _ValidatedQuestion(
@@ -236,6 +291,8 @@ def _collect_cell_questions(
                     flags=flags,
                 )
             )
+            if len(cell_questions) >= needed:
+                break
 
     validate([_candidate_from_bank(bank_question) for bank_question in available], needed)
 
@@ -255,6 +312,20 @@ def _collect_cell_questions(
             attempts,
             MAX_REGENERATION_ATTEMPTS,
         )
+        needed_types = []
+        if req.type_distribution:
+            for qtype, target in req.type_distribution.items():
+                curr = sum(
+                    1 for q in list(accepted) + list(cell_questions)
+                    if str(getattr(q.payload, "question_type", "") or "").upper() == qtype.upper()
+                )
+                if curr < target:
+                    needed_types.append(qtype)
+        if not needed_types and req.question_types:
+            needed_types = list(req.question_types)
+        if not needed_types:
+            needed_types = ["SINGLE_CHOICE"]
+
         try:
             generated = question_bank_service.generate_questions_from_documents(
                 db=db,
@@ -262,7 +333,7 @@ def _collect_cell_questions(
                 req=DocumentQuestionGenRequest(
                     document_ids=[str(document_id) for document_id in req.document_ids],
                     skill_ids=[str(cell.skill_id)],
-                    question_types=["SINGLE_CHOICE"],
+                    question_types=needed_types,
                     difficulty_levels=[cell.difficulty],
                     questions_per_level={difficulty: missing},
                     num_questions=missing,
@@ -279,6 +350,14 @@ def _collect_cell_questions(
             if _matches_cell(bank_question, class_id=class_id, cell=cell)
         ]
         validate(candidates, missing)
+
+    if len(cell_questions) < needed:
+        # If still missing due to strict type filtering, fill remaining with any available valid candidate
+        validate(
+            [_candidate_from_bank(bank_question) for bank_question in available],
+            needed - len(cell_questions),
+            relax_type_quota=True,
+        )
 
     if len(cell_questions) < needed:
         raise ValueError(
@@ -304,11 +383,12 @@ def _persist_blueprint_quiz(
         creator_id=user_id,
         title=req.title,
         description=req.description,
-        time_limit_minutes=req.time_limit_minutes,
+        time_limit_minutes=req.time_limit_minutes if req.time_limit_minutes is not None else 45,
         passing_score=req.passing_score,
+        passing_percentage=req.passing_percentage if getattr(req, "passing_percentage", None) is not None else 70.0,
         opens_at=req.opens_at,
         closes_at=req.closes_at,
-        max_attempts=req.max_attempts,
+        max_attempts=req.max_attempts if req.max_attempts is not None else 1,
         show_solutions_after_submission=req.show_solutions_after_submission,
         status="DRAFT",
     )
@@ -409,17 +489,33 @@ def generate_quiz_from_blueprint(
     # 2. Validate each cell's bank pool and fill shortfalls from the same cell
     for cell in cells_to_sample:
         difficulty = str(cell.difficulty).upper()
+        equiv = EQUIVALENT_DIFFICULTIES.get(difficulty, {difficulty})
         bank_query = (
             select(BankQuestion)
             .options(selectinload(BankQuestion.options))
             .where(
                 BankQuestion.class_id == class_id,
                 BankQuestion.skill_id == cell.skill_id,
-                func.upper(BankQuestion.difficulty) == difficulty,
+                func.upper(BankQuestion.difficulty).in_([d.upper() for d in equiv]),
             )
         )
+        if req.question_types:
+            bank_query = bank_query.where(BankQuestion.question_type.in_(req.question_types))
+
         available = list(db.scalars(bank_query).all())
         random.shuffle(available)
+
+        if req.type_distribution:
+            def type_priority(bq: BankQuestion) -> int:
+                qtype = str(getattr(bq, "question_type", "") or "").upper()
+                target_quota = req.type_distribution.get(qtype, 0)
+                already_chosen = sum(
+                    1 for q in chosen_questions
+                    if str(getattr(q.payload, "question_type", "") or "").upper() == qtype
+                )
+                return 0 if already_chosen < target_quota else 1
+
+            available.sort(key=type_priority)
         chosen_questions.extend(
             _collect_cell_questions(
                 db,
@@ -468,12 +564,13 @@ def swap_or_regenerate_question(
     }
 
     # Find another question in Question Bank with identical skill and difficulty
+    equiv = EQUIVALENT_DIFFICULTIES.get(question.difficulty.upper(), {question.difficulty.upper()})
     bank_query = (
         select(BankQuestion)
         .options(selectinload(BankQuestion.options))
         .where(
             BankQuestion.class_id == class_id,
-            func.upper(BankQuestion.difficulty) == question.difficulty.upper(),
+            func.upper(BankQuestion.difficulty).in_([d.upper() for d in equiv]),
         )
     )
     if question.skill_id:
