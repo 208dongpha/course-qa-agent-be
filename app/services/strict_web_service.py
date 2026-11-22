@@ -295,8 +295,14 @@ def search_web_evidence(
     *,
     search_fn: Callable[..., Sequence[rag_service.WebResult]] = rag_service.search_internet,
     fetch_fn: Callable[[str], str] = fetch_public_web,
+    relevance_score_fn: Callable[[str, str], float] | None = None,
 ) -> list[WebEvidence]:
-    """Search first, then fetch only public HTTP(S) pages with bounded reads."""
+    """Search first, then fetch only public HTTP(S) pages with bounded reads.
+
+    Fetched pages are scored for relevance to the question before they become
+    evidence (AI-168). A page below ``WEB_RELEVANCE_THRESHOLD`` is dropped, so
+    an off-topic result cannot reach the answer or become a citation.
+    """
 
     results = list(search_fn(query, verify_urls=False))
     evidence: list[WebEvidence] = []
@@ -315,12 +321,26 @@ def search_web_evidence(
         if not clean:
             failures += 1
             continue
+        relevant = rag_service.filter_relevant_web_results(
+            query,
+            [
+                rag_service.WebResult(
+                    title=(result.title or result.url).strip(),
+                    url=safe_url,
+                    content=clean[:20_000],
+                )
+            ],
+            score_fn=relevance_score_fn,
+        )
+        if not relevant:
+            failures += 1
+            continue
         evidence.append(
             WebEvidence(
                 source_id=f"W{len(evidence) + 1}",
-                title=(result.title or result.url).strip(),
+                title=relevant[0].title,
                 url=safe_url,
-                content=clean[:20_000],
+                content=relevant[0].content,
             )
         )
     if not evidence:

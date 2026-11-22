@@ -24,6 +24,7 @@ from app.models.skill import Skill
 from app.models.user import User
 from app.schemas.question_bank import DocumentQuestionGenRequest
 from app.schemas.quiz import (
+    LEVEL_NORMALIZATION,
     BlueprintAvailabilityResponse,
     BlueprintCellAvailability,
     BlueprintSkillCell,
@@ -74,9 +75,13 @@ def get_blueprint_availability(db: Session, class_id: uuid.UUID) -> BlueprintAva
         .group_by(BankQuestion.skill_id, BankQuestion.difficulty)
     )
     counts_rows = db.execute(counts_query).all()
-    counts_map: dict[tuple[uuid.UUID, str], int] = {
-        (row[0], row[1].upper()): row[2] for row in counts_rows
-    }
+    # Rows written before AI-160 still carry Dreyfus names (NOVICE, BEGINNER, ...);
+    # map them onto the standard levels the blueprint cells use, or they count as zero.
+    counts_map: dict[tuple[uuid.UUID, str], int] = {}
+    for skill_id, difficulty, count in counts_rows:
+        level = LEVEL_NORMALIZATION.get(str(difficulty).upper(), str(difficulty).upper())
+        key = (skill_id, level)
+        counts_map[key] = counts_map.get(key, 0) + count
 
     cells: list[BlueprintCellAvailability] = []
     total_bank = 0
@@ -164,6 +169,12 @@ def _candidate_from_bank(bank_question: Any) -> tuple[GeneratedQuestion, list[st
     """Wrap a bank/generated row as a validator candidate plus its source flags."""
 
     source_flags = getattr(bank_question, "validation_flags", None) or []
+    if not source_flags:
+        # BankQuestion has no validation_flags column; AI-206 stores the cue
+        # flags inside grading_config, so read them from there.
+        grading_config = getattr(bank_question, "grading_config", None)
+        if isinstance(grading_config, dict):
+            source_flags = grading_config.get("validation_flags") or []
     return (
         GeneratedQuestion(
             data=_bank_question_payload(bank_question),
@@ -562,7 +573,7 @@ def compute_skill_radar_report(
         ans = answers_by_qid.get(q.id)
         earned = Decimal(str(ans.score_awarded or 0)) if ans else Decimal(0)
         max_p = Decimal(str(q.points or 1.0))
-        diff = q.difficulty.upper() if q.difficulty else "NOVICE"
+        diff = q.difficulty.upper() if q.difficulty else "NO_EXPERIENCE"
         items_by_skill[code]["answers"].append(
             {
                 "difficulty": diff,

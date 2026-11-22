@@ -6,9 +6,10 @@ Create Date: 2026-11-20
 """
 
 import logging
-from pathlib import Path
 import runpy
 import uuid
+from pathlib import Path
+
 from sqlalchemy.orm import Session
 
 from alembic import op
@@ -99,8 +100,21 @@ def seed_skill_bank(db: Session) -> None:
             code = s_data["code"]
             skill = existing_skills[code]
             rubrics = s_data.get("rubrics", {})
-            for lvl, desc in rubrics.items():
-                th = 80 if lvl == "NOVICE" else (75 if lvl == "BEGINNER" else (70 if lvl == "COMPETENT" else (65 if lvl == "PROFICIENT" else 60)))
+            for raw_lvl, desc in rubrics.items():
+                lvl = {
+                    "NOVICE": "NO_EXPERIENCE",
+                    "BEGINNER": "BASIC",
+                    "COMPETENT": "INTERMEDIATE",
+                    "PROFICIENT": "ADVANCED",
+                    "MASTER": "EXPERT",
+                }.get(raw_lvl, raw_lvl)
+                th = (
+                    80 if lvl in ("NO_EXPERIENCE", "NOVICE")
+                    else (75 if lvl in ("BASIC", "BEGINNER")
+                    else (70 if lvl in ("INTERMEDIATE", "COMPETENT")
+                    else (65 if lvl in ("ADVANCED", "PROFICIENT")
+                    else 60)))
+                )
                 rubric = existing_rubrics.get((skill.id, lvl))
                 if rubric:
                     rubric.description = desc

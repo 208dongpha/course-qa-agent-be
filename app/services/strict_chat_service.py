@@ -63,6 +63,11 @@ NO_CLASS_DOCUMENTS_MESSAGE = "Giáo viên chưa tải tài liệu nào cho khóa
 STRICT_GENERATION_ERROR_MESSAGE = (
     "The course-material answer could not be validated. Please try again."
 )
+# The model being down (quota exhausted, provider outage, timeout) says nothing
+# about the course materials, so it must not reuse the validation message.
+STRICT_MODEL_UNAVAILABLE_MESSAGE = (
+    "The AI model is temporarily unavailable. Please try again in a moment."
+)
 WEB_CONSENT_ERROR_MESSAGE = (
     "The web answer could not be completed. Please try again."
 )
@@ -480,6 +485,10 @@ async def stream_chat(
                     model_invoker=strict_model_invoker,
                     timeout_seconds=max(1.0, budget - (time.monotonic() - started)),
                 )
+            except strict_sources_service.StrictSourcesModelError:
+                logger.warning("Strict-source model call failed; failing closed.", exc_info=True)
+                yield _sse("error", {"message": STRICT_MODEL_UNAVAILABLE_MESSAGE})
+                return
             except strict_sources_service.StrictSourcesError:
                 logger.warning("Strict-source validation failed; failing closed.", exc_info=True)
                 yield _sse("error", {"message": STRICT_GENERATION_ERROR_MESSAGE})
@@ -631,7 +640,7 @@ async def stream_chat(
 
             offer = None
             if (
-                result.status in ("partial", "none")
+                result.status == "none"
                 and user_id is not None
                 and resolved_session_id is not None
             ):

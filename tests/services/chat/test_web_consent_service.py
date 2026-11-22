@@ -155,7 +155,7 @@ async def _collect(stream) -> list[str]:
     return [item async for item in stream]
 
 
-def test_partial_offer_stores_only_missing_and_conflicting_segments(db: Session) -> None:
+def test_partial_result_creates_no_offer(db: Session) -> None:
     session = _session(db)
     offer = web_consent_service.create_offer_for_result(
         db,
@@ -167,14 +167,11 @@ def test_partial_offer_stores_only_missing_and_conflicting_segments(db: Session)
         result=_result("partial", unsupported=("x",), conflicting=("y",)),
     )
 
-    assert offer is not None
-    assert offer.scope_kind == "missing"
-    assert offer.scope_segments == ["missing part 1", "conflict part 1"]
-    assert offer.query_text == "missing part 1 conflict part 1"
-    assert offer.status == "pending"
+    assert offer is None
+    assert db.query(ChatWebConsent).count() == 0
 
 
-def test_offer_preserves_conflict_warning_and_citations(db: Session) -> None:
+def test_none_offer_keeps_conflict_warning_and_citations(db: Session) -> None:
     session = _session(db)
     offer = web_consent_service.create_offer_for_result(
         db,
@@ -183,7 +180,7 @@ def test_offer_preserves_conflict_warning_and_citations(db: Session) -> None:
         session_id=session.id,
         assistant_message_id=None,
         question="What is X and Y?",
-        result=_result("partial", conflicting=("y",)),
+        result=_result("none", conflicting=("y",)),
         conflict_note="Source 1 says early; source 2 says late.",
         conflict_citations=[
             {
@@ -201,6 +198,7 @@ def test_offer_preserves_conflict_warning_and_citations(db: Session) -> None:
         ],
     )
     assert offer is not None
+    assert offer.scope_kind == "full"
     assert offer.conflict_note == "Source 1 says early; source 2 says late."
     read = web_consent_service.offer_read(offer)
     assert read.conflict_note == offer.conflict_note
@@ -225,7 +223,8 @@ def test_none_offer_uses_the_full_question_scope(db: Session) -> None:
     assert offer.query_text == "Whole compound question?"
 
 
-def test_full_result_creates_no_offer(db: Session) -> None:
+@pytest.mark.parametrize("status", ["full", "partial"])
+def test_non_none_result_creates_no_offer(db: Session, status: str) -> None:
     session = _session(db)
     offer = web_consent_service.create_offer_for_result(
         db,
@@ -234,19 +233,10 @@ def test_full_result_creates_no_offer(db: Session) -> None:
         session_id=session.id,
         assistant_message_id=None,
         question="Full question",
-        result=_result("partial"),
+        result=_result(status),
     )
-    # A partial result with no missing segments still falls back to the whole question.
-    assert offer is not None
-    assert web_consent_service.create_offer_for_result(
-        db,
-        user_id=db.info["user_id"],
-        class_id=db.info["class_id"],
-        session_id=session.id,
-        assistant_message_id=None,
-        question="Full question",
-        result=StrictSourcesResult(question="Full question", status="full", answer="ok"),
-    ) is None
+    assert offer is None
+    assert db.query(ChatWebConsent).count() == 0
 
 
 def test_expire_pending_offers_invalidates_only_the_target_conversation(db: Session) -> None:

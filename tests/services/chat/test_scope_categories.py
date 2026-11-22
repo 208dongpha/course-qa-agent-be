@@ -200,7 +200,7 @@ def test_preprocess_student_query_normal_text():
 import uuid
 from unittest.mock import MagicMock
 
-from app.services import chat_retrieval_service, chat_service, rag_service
+from app.services import chat_retrieval_service, chat_service, rag_service, web_relevance_service
 
 
 def _make_retrieval_decision(score: float | None, source: str, cluster_count: int = 1) -> rag_service.RetrievalDecision:
@@ -324,6 +324,11 @@ def test_decision_truth_table_20_scenarios(
         web_called.append(q)
         return [rag_service.WebResult(title="Web Result", url="https://example.com", content="Web content")]
     monkeypatch.setattr(rag_service, "search_internet", fake_web_search)
+
+    async def keep_web(_question, results, **_kwargs):
+        return list(results)
+
+    monkeypatch.setattr(web_relevance_service, "judge_web_results", keep_web)
 
     # Setup Gatekeeper mock
     if verdict == "gate_error":

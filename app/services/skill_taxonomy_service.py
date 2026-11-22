@@ -7,7 +7,7 @@ import unicodedata
 from decimal import Decimal
 from typing import Any
 
-from app.models.quiz import BLOOM_LEVELS
+from app.models.quiz import SKILL_LEVELS
 
 # Bảng ánh xạ ký tự đặc biệt phổ biến trong lập trình
 SPECIAL_CHAR_MAP = {
@@ -20,7 +20,29 @@ SPECIAL_CHAR_MAP = {
     "\\": "_",
 }
 
+LEVEL_NORMALIZATION = {
+    "NOVICE": "NO_EXPERIENCE",
+    "REMEMBER": "NO_EXPERIENCE",
+    "NO_EXPERIENCE": "NO_EXPERIENCE",
+    "BEGINNER": "BASIC",
+    "UNDERSTAND": "BASIC",
+    "BASIC": "BASIC",
+    "COMPETENT": "INTERMEDIATE",
+    "APPLY": "INTERMEDIATE",
+    "INTERMEDIATE": "INTERMEDIATE",
+    "PROFICIENT": "ADVANCED",
+    "ADVANCED": "ADVANCED",
+    "MASTER": "EXPERT",
+    "EXPERT": "EXPERT",
+}
+
 DEFAULT_THRESHOLDS: dict[str, int] = {
+    "NO_EXPERIENCE": 80,
+    "BASIC": 75,
+    "INTERMEDIATE": 70,
+    "ADVANCED": 65,
+    "EXPERT": 60,
+    # Backward compatibility
     "NOVICE": 80,
     "BEGINNER": 75,
     "COMPETENT": 70,
@@ -97,7 +119,7 @@ def evaluate_skill_taxonomy(
     }
     """
     cfg_thresholds = dict(thresholds or DEFAULT_THRESHOLDS)
-    levels = list(BLOOM_LEVELS)  # ["NOVICE", "BEGINNER", "COMPETENT", "PROFICIENT", "MASTER"]
+    levels = list(SKILL_LEVELS)  # ["NO_EXPERIENCE", "BASIC", "INTERMEDIATE", "ADVANCED", "EXPERT"]
     report_skills: dict[str, Any] = {}
 
     for skill_code, skill_data in items_by_skill.items():
@@ -112,7 +134,8 @@ def evaluate_skill_taxonomy(
         max_map: dict[str, Decimal] = {lvl: Decimal(0) for lvl in levels}
 
         for ans in answers:
-            lvl = ans["difficulty"]
+            raw_lvl = ans.get("difficulty", "NO_EXPERIENCE")
+            lvl = LEVEL_NORMALIZATION.get(str(raw_lvl).upper(), str(raw_lvl).upper())
             if lvl in levels:
                 counts[lvl] += 1
                 earned_map[lvl] += Decimal(str(ans.get("earned_pts", 0)))
@@ -161,18 +184,18 @@ def evaluate_skill_taxonomy(
         provisional = False
         ceiling_reached = False
 
-        # Khởi đầu tại Novice
-        novice_stat = breakdown["NOVICE"]["status"]
-        if novice_stat == "NO_DATA":
+        first_lvl = levels[0]
+        first_stat = breakdown[first_lvl]["status"]
+        if first_stat == "NO_DATA":
             reason = "NO_DATA"
-        elif novice_stat == "INSUFFICIENT_DATA":
+        elif first_stat == "INSUFFICIENT_DATA":
             reason = "INSUFFICIENT_DATA"
             provisional = True
-        elif not breakdown["NOVICE"]["passed"]:
-            reason = "BELOW_NOVICE_THRESHOLD"
-            blocked_at = "NOVICE"
+        elif not breakdown[first_lvl]["passed"]:
+            reason = f"BELOW_{first_lvl}_THRESHOLD"
+            blocked_at = first_lvl
         else:
-            achieved_level = "NOVICE"
+            achieved_level = first_lvl
             for i in range(1, len(levels)):
                 lvl = levels[i]
                 stat = breakdown[lvl]["status"]
@@ -218,7 +241,7 @@ def evaluate_skill_taxonomy(
         base_score = 0.0 if achieved_level == "NONE" else float((levels.index(achieved_level) + 1) * 20)
         bonus = 0.0
 
-        if achieved_level != "MASTER":
+        if achieved_level != levels[-1]:
             next_idx = 0 if achieved_level == "NONE" else levels.index(achieved_level) + 1
             if next_idx < len(levels):
                 next_lvl = levels[next_idx]
