@@ -1546,7 +1546,8 @@ def test_reopened_ticket_uses_a_fresh_escalation_window(client, db_session, inbo
 
 def test_escalation_sla_is_capped_below_ticket_expiration(client, db_session, inbox):
     db_session.query(Ticket).delete()
-    db_session.commit()
+    # Exercise the SLA cap on a calendar without seeded holidays.
+    db_session.query(Holiday).delete()
     db_session.add(SystemConfig(key="ticket_escalation_sla_hours", value="200"))
     db_session.commit()
     escalated = _old_open_ticket(db_session, hours=167.5)
