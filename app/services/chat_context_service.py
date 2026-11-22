@@ -42,6 +42,14 @@ logger = logging.getLogger(__name__)
 
 _CITATION_MARKER = re.compile(r"\[\d+\]")
 
+# AI-186 AC-04: the follow-up rewrite shares one wall-clock deadline between the
+# primary and fallback model. The primary gets this share of the remaining
+# budget; the fallback gets everything left after it. A 60/40 split leaves the
+# fallback enough time to answer while still giving the primary (the model the
+# admin configured) the larger slice. Both are also capped by
+# CHAT_CONDENSE_TIMEOUT_SECONDS, so the split never exceeds the per-call cap.
+PRIMARY_BUDGET_SHARE = 0.6
+
 
 @dataclass(frozen=True)
 class ConversationExchange:
@@ -98,9 +106,13 @@ async def _ainvoke_short(
         return await model.ainvoke(messages)
 
     cap = settings.chat_condense_timeout_seconds
-    timeout = _remaining_timeout(deadline, cap)
-    if timeout <= 0:
+    remaining = _remaining_timeout(deadline, cap)
+    if remaining <= 0:
         raise TimeoutError("No time left for the follow-up rewrite.")
+    # AI-186 AC-04: the primary gets PRIMARY_BUDGET_SHARE of what is left, the
+    # fallback gets the remainder. The split is computed once so a slow primary
+    # cannot eat the fallback's slice.
+    primary_timeout = remaining * PRIMARY_BUDGET_SHARE
 
     started = time.monotonic()
     try:
@@ -108,11 +120,11 @@ async def _ainvoke_short(
             gateway.ainvoke_chat(
                 db,
                 messages,
-                timeout=timeout,
+                timeout=primary_timeout,
                 allow_fallback=False,
                 avoid_sticky_key=True,
             ),
-            timeout=timeout,
+            timeout=primary_timeout,
         )
     except Exception as exc:  # any provider failure may need the fallback
         logger.warning(
@@ -121,19 +133,19 @@ async def _ainvoke_short(
             type(exc).__name__,
             settings.chat_fallback_model,
         )
-        timeout = _remaining_timeout(deadline, cap)
-        if timeout <= 0:
+        fallback_timeout = _remaining_timeout(deadline, cap)
+        if fallback_timeout <= 0:
             raise TimeoutError("No time left for the fallback rewrite.") from exc
         return await asyncio.wait_for(
             gateway.ainvoke_chat(
                 db,
                 messages,
                 model=settings.chat_fallback_model,
-                timeout=timeout,
+                timeout=fallback_timeout,
                 allow_fallback=False,
                 avoid_sticky_key=True,
             ),
-            timeout=timeout,
+            timeout=fallback_timeout,
         )
 
 
@@ -240,9 +252,7 @@ def _as_exchanges(
         used.add(chosen.id)
         if course is not None:
             used.add(course.id)
-        exchanges.append(
-            ConversationExchange(user=user.content, assistant=chosen.content)
-        )
+        exchanges.append(ConversationExchange(user=user.content, assistant=chosen.content))
     return exchanges
 
 

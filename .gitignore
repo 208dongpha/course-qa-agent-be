@@ -28,3 +28,6 @@ docker-compose.override.yml
 Thumbs.db
 graphify-out/
 AGENTS.md
+
+# Local scratch for eval runs
+.eval-scratch/

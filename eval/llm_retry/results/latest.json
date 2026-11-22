@@ -1,0 +1,31 @@
+{
+  "dry_run": false,
+  "runs": [
+    {
+      "mode": "baseline",
+      "provider": "GeminiProvider",
+      "requests": 60,
+      "succeeded": 60,
+      "gave_up": 0,
+      "success_rate": 1.0,
+      "status_counts": {},
+      "total_retries": 0,
+      "total_wait_seconds": 0,
+      "p50_latency_ms": 767.8,
+      "p95_latency_ms": 18281.6
+    },
+    {
+      "mode": "retry",
+      "provider": "GeminiProvider",
+      "requests": 60,
+      "succeeded": 60,
+      "gave_up": 0,
+      "success_rate": 1.0,
+      "status_counts": {},
+      "total_retries": 0,
+      "total_wait_seconds": 0,
+      "p50_latency_ms": 824.8,
+      "p95_latency_ms": 10337.4
+    }
+  ]
+}
