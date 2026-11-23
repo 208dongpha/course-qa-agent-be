@@ -21,7 +21,8 @@ EMAIL_MERGE_REVISION = "0052_merge_email_outbox_consent"
 SKILL_TAXONOMY_REVISION = "0053_global_skill_taxonomy"
 SKILL_BANK_REVISION = "0054_seed_skill_bank"
 CHAT_CURSOR_REVISION = "0055_chat_cursor_pagination"
-HEAD_REVISION = "0056_sync_skill_levels"
+SKILL_SYNC_REVISION = "0056_sync_skill_levels"
+HEAD_REVISION = "0057_student_skill_attainment"
 
 BASELINE_DDL = (
     'CREATE TABLE "user" (id CHAR(32) PRIMARY KEY)',
@@ -275,6 +276,7 @@ def test_email_merge_upgrades_to_current_head_on_postgres(postgres_engine):
     # Reuse the historical skill migration to build its real constraints and indexes.
     with postgres_engine.begin() as conn:
         for ddl in (
+            'CREATE TABLE "user" (id UUID PRIMARY KEY)',
             "CREATE TABLE class (id UUID PRIMARY KEY)",
             "CREATE TABLE quiz (id UUID PRIMARY KEY, class_id UUID)",
             "CREATE TABLE quiz_question (id UUID PRIMARY KEY, quiz_id UUID, difficulty TEXT)",
@@ -305,7 +307,9 @@ def test_graph_is_a_single_merge_head():
 
     assert script.get_heads() == [HEAD_REVISION]
     head = script.get_revision(HEAD_REVISION)
-    assert head.down_revision == CHAT_CURSOR_REVISION
+    assert head.down_revision == SKILL_SYNC_REVISION
+    skill_sync = script.get_revision(SKILL_SYNC_REVISION)
+    assert skill_sync.down_revision == CHAT_CURSOR_REVISION
     chat_cursor = script.get_revision(CHAT_CURSOR_REVISION)
     assert chat_cursor.down_revision == SKILL_BANK_REVISION
     skill_bank = script.get_revision(SKILL_BANK_REVISION)

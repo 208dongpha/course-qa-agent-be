@@ -37,6 +37,7 @@ from app.schemas.quiz import (
 )
 from app.services.quiz_excel import FILL_IN_BLANK_ANSWERS_KEY
 from app.services.quiz_grading import grade_question_submission
+from app.services.skill_attainment_service import record_attempt_attainments
 
 PUBLISHED_STATUS = "PUBLISHED"
 IN_PROGRESS = "IN_PROGRESS"
@@ -344,6 +345,7 @@ def grade_attempt(db: Session, attempt_id: uuid.UUID, *, commit: bool = True) ->
             # queries can treat every question uniformly.
             answer = QuizAnswer(attempt_id=attempt.id, question_id=question.id)
             db.add(answer)
+            existing_answers[question.id] = answer
         score, is_correct, breakdown = _grade_question(question, answer)
         answer.score_awarded = score
         answer.is_correct = is_correct
@@ -362,6 +364,10 @@ def grade_attempt(db: Session, attempt_id: uuid.UUID, *, commit: bool = True) ->
     attempt.passing_score = passing_score
     attempt.is_passed = attempt_is_passed(total_score, max_score, passing_percentage)
     attempt.graded_at = _now()
+
+    # AI-205: the profile record lives in the same transaction as the scores.
+    # commit=False keeps the caller in charge; a rollback must not grant a skill.
+    record_attempt_attainments(db, quiz, attempt, existing_answers)
 
     if commit:
         try:
