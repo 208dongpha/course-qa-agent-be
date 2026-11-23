@@ -770,14 +770,14 @@ def test_blueprint_availability_service_and_endpoint(client, db_session, seed_cl
     avail = get_blueprint_availability(db_session, clazz.id)
     assert avail.class_id == clazz.id
     assert avail.total_bank_questions == 24  # 2 skills * 3 levels * 4 questions
-    assert len(avail.cells) == 10  # 2 skills * 5 Dreyfus levels
+    assert len(avail.cells) == 18  # 2 skills * 9 levels (4 Bloom + 5 Dreyfus)
 
     # API route test
     res = client.get(f"/api/classes/{clazz.id}/quizzes/blueprint-matrix", headers=headers)
     assert res.status_code == 200
     body = res.json()
     assert body["total_bank_questions"] == 24
-    assert len(body["cells"]) == 10
+    assert len(body["cells"]) == 18
 
 
 def test_generate_quiz_from_blueprint(client, db_session, seed_class_and_skills):

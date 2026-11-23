@@ -31,3 +31,7 @@ AGENTS.md
 
 # Local scratch for eval runs
 .eval-scratch/
+
+# Local HuggingFace cache when ~/.cache is not writable
+.hfhome/
+pytest-of-*/
