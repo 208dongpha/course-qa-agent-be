@@ -1,8 +1,9 @@
 """Admin leave review and optional class coverage."""
 
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 
 from app.core.security import create_access_token
+from app.models.attendance import LeaveRequest
 from app.models.course import Enrollment
 from app.models.ticket import Ticket
 from app.models.user import Role, User
@@ -396,3 +397,56 @@ def test_admin_can_manually_transfer_to_class_assistant(handover_client, handove
     assert res.status_code == 200, res.text
     db.refresh(ticket)
     assert ticket.owner_trainer_id == assistant.id
+
+
+def test_admin_leave_year_includes_requests_overlapping_either_boundary(handover_client, handover_db):
+    db, client = handover_db, handover_client
+    cases = [
+        ("2025-12-30", "2026-01-01", "accepted"),
+        ("2026-04-26", "2026-04-27", "pending"),
+        ("2026-12-31", "2027-01-02", "accepted"),
+        ("2025-12-30", "2025-12-31", "accepted"),
+        ("2027-01-01", "2027-01-02", "pending"),
+    ]
+    for day_from, day_to, leave_status in cases:
+        db.add(
+            LeaveRequest(
+                trainer_id=db.info["primary_id"],
+                date_from=date.fromisoformat(day_from),
+                date_to=date.fromisoformat(day_to),
+                status=leave_status,
+            )
+        )
+    db.commit()
+
+    url = "/api/admin/leaves"
+    auth = headers(db, "admin_id")
+    response = client.get(url, params={"year": 2026}, headers=auth)
+    assert response.status_code == 200
+    assert {(row["date_from"], row["date_to"]) for row in response.json()} == {
+        ("2025-12-30", "2026-01-01"),
+        ("2026-04-26", "2026-04-27"),
+        ("2026-12-31", "2027-01-02"),
+    }
+
+    response = client.get(url, params={"year": 2026, "status": "pending"}, headers=auth)
+    assert response.status_code == 200
+    assert [row["date_from"] for row in response.json()] == ["2026-04-26"]
+    assert len(client.get(url, headers=auth).json()) == len(cases)
+
+
+def test_admin_leave_year_validates_bounds_and_requires_admin(handover_client, handover_db):
+    url = "/api/admin/leaves"
+    for year in (0, 10000):
+        assert (
+            handover_client.get(
+                url, params={"year": year}, headers=headers(handover_db, "admin_id")
+            ).status_code
+            == 422
+        )
+    assert (
+        handover_client.get(
+            url, params={"year": 2026}, headers=headers(handover_db, "primary_id")
+        ).status_code
+        == 403
+    )

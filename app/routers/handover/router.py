@@ -400,6 +400,7 @@ def reject_handover(
 @router.get("/admin/leaves", response_model=list[LeaveRequestRead])
 def list_admin_leaves(
     status: str | None = None,
+    year: int | None = Query(default=None, ge=1, le=9999),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
@@ -409,6 +410,11 @@ def list_admin_leaves(
     query = db.query(LeaveRequest)
     if status:
         query = query.filter(LeaveRequest.status == status)
+    if year is not None:
+        query = query.filter(
+            LeaveRequest.date_from <= date(year, 12, 31),
+            LeaveRequest.date_to >= date(year, 1, 1),
+        )
     return query.order_by(LeaveRequest.created_at.desc()).all()
 
 
