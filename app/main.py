@@ -17,6 +17,7 @@ from app.core.logging import configure_logging
 from app.core.seed import seed_database
 from app.routers import holidays
 from app.routers.admin.router import router as admin_router
+from app.routers.analytics import router as analytics_router
 from app.routers.attendance import (
     router as attendance_router,
 )
@@ -136,6 +137,7 @@ app.add_middleware(
 # Per-Epic routers land here as sprints progress.
 app.include_router(auth_router)
 app.include_router(admin_router)
+app.include_router(analytics_router)
 app.include_router(chat_router)
 app.include_router(class_config_router)
 app.include_router(documents_router)
