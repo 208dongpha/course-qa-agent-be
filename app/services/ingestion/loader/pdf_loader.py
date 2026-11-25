@@ -3,6 +3,7 @@
 from pathlib import Path
 from typing import Any
 
+import pymupdf
 import pymupdf4llm
 import pypdfium2 as pdfium
 from PIL import Image
@@ -29,6 +30,16 @@ def extract_raw_embedded_images(file_path: str, min_size: int = 60) -> dict[str,
                     images[f"_page_{p_idx}_embedded_{img_idx}.png"] = bitmap.to_pil()
                     img_idx += 1
     return images
+
+
+def _extract_pdf_outline(file_path: Path) -> list[list[Any]]:
+    """Extract native PDF outline entries as [level, title, page] rows."""
+    try:
+        with pymupdf.open(file_path) as doc:
+            return doc.get_toc(simple=True)
+    except (OSError, RuntimeError, ValueError):
+        # An unreadable bookmark tree still permits text-based routing.
+        return []
 
 
 def pdf_loader(file_path: str | Path, extract_images: bool = True) -> dict[str, Any]:
@@ -78,6 +89,7 @@ def pdf_loader(file_path: str | Path, extract_images: bool = True) -> dict[str, 
         "extension": path.suffix.lower(),
         "type": "pdf",
         "loader": "pymupdf4llm",
+        "outline": _extract_pdf_outline(path),
     }
 
     return {

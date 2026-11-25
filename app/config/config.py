@@ -266,8 +266,13 @@ class Settings(BaseSettings):
         return self.email_rate_limit_per_minute
 
     # Chunking and retrieval configuration
+    chunking_strategy: Literal["legacy", "auto"] = Field(
+        default="auto",
+        validation_alias="CHUNKING_STRATEGY",
+    )
     chunk_size: int = Field(default=800, validation_alias="CHUNK_SIZE")
     chunk_overlap: int = Field(default=120, validation_alias="CHUNK_OVERLAP")
+    min_chunk_size: int = Field(default=250, ge=0, validation_alias="MIN_CHUNK_SIZE")
     separators: list[str] = Field(
         default=["\n\n", "\n", ". ", "? ", "! ", "; ", " ", ""],
         validation_alias="SEPARATORS",
