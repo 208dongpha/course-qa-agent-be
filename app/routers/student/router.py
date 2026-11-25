@@ -7,6 +7,7 @@ they own, admins everything. No mock data — 404/empty when nothing exists.
 
 from __future__ import annotations
 
+import re
 import uuid
 
 from fastapi import APIRouter, Depends, HTTPException, status
@@ -16,6 +17,7 @@ from sqlalchemy.orm import Session
 from app.core.deps import get_current_user, get_db
 from app.models.course import Class, Enrollment
 from app.models.document import Document
+from app.models.skill import ClassSkill, Skill
 from app.models.user import User
 
 router = APIRouter(prefix="/api/student", tags=["student"])
@@ -61,12 +63,23 @@ class ClassDocumentRead(BaseModel):
     model_config = {"from_attributes": True}
 
 
+class UnitSkillRead(BaseModel):
+    skill_id: uuid.UUID
+    skill_name: str
+    level: str
+    level_index: int = 1
+    is_starred: bool = False
+
+    model_config = {"from_attributes": True}
+
+
 class SyllabusUnitRead(BaseModel):
     id: uuid.UUID
     unit_number: int
     unit_title: str
     description: str | None = None
     content: str
+    skills: list[UnitSkillRead] = []
 
     model_config = {"from_attributes": True}
 
@@ -307,6 +320,48 @@ def class_documents(
     ]
 
 
+_SKILL_CONCEPT_MAP: dict[str, list[str]] = {
+    "CPP_POINTERS_MEMORY": ["pointer", "pointers", "references", "reference", "dereference", "dynamic memory"],
+    "CPP_STL": ["stl", "vector", "std::string", "std::vector", "collections", "container", "iterator"],
+    "CPP_OOP_PILLARS": ["oop", "classes", "class", "inheritance", "polymorphism", "encapsulation"],
+    "CPP_VALGRIND": ["valgrind", "gdb", "debugging", "debugger", "debug"],
+    "CPP_CMAKE": ["cmake", "compiler flags", "compile", "c++17", "build tool"],
+    "SYSTEMS_MEMORY_MANAGEMENT_IN_C": ["memory management", "dynamic memory", "memory", "allocation", "stack and heap", "memory leak", "new and delete"],
+    "JAVA_OOP": ["oop", "classes", "inheritance", "polymorphism", "encapsulation", "java classes"],
+    "JAVA_MAVEN": ["maven", "pom.xml", "build lifecycle", "dependencies"],
+    "JAVA_GRADLE": ["gradle", "build.gradle", "task automation"],
+    "JAVA_SPRING_BOOT": ["spring boot", "dependency injection", "spring framework"],
+    "JAVA_HIBERNATE": ["hibernate", "jpa", "orm", "entity mapping"],
+    "JAVA_CONCURRENCY": ["jvm concurrency", "multithreading", "thread pool", "executor"],
+    "JAVA_SECURITY": ["spring security", "oauth2", "jwt", "authentication"],
+    "PY_FASTAPI": ["fastapi", "rest api", "pydantic", "uvicorn", "async api"],
+    "PY_DATA_ANALYSIS": ["data analysis", "numpy", "exploratory data analysis", "cleaning"],
+    "PY_PYTEST": ["pytest", "unit testing", "fixtures", "assertions"],
+    "PY_LANGCHAIN": ["langchain", "prompt engineering", "prompting", "agents", "llm chains", "copilot"],
+    "PY_PANDAS": ["pandas", "dataframe", "data analysis", "data processing"],
+    "PY_LUIGI": ["luigi", "pipeline", "workflow"],
+    "PY_IPYTHON": ["ipython", "jupyter", "notebook", "interactive"],
+    "AI_KERAS": ["tensorflow", "keras", "deep learning", "neural networks"],
+    "AI_PYTORCH": ["pytorch", "deep learning", "tensors", "neural networks"],
+    "AI_SCIKIT_LEARN": ["scikit", "machine learning", "classification", "regression"],
+    "AI_RAG_PIPELINE": ["rag", "retrieval-augmented", "vector store", "embeddings"],
+    "AI_HUGGINGFACE": ["hugging face", "transformers", "pretrained models", "nlp"],
+    "AI_OLLAMA": ["ollama", "local llm", "chatgpt", "prompt engineering"],
+    "DEVOPS_GIT": ["git", "github", "version control", "commits", "repository", "copilot"],
+    "DEVOPS_DOCKER": ["docker", "containerization", "dockerfile", "containers"],
+}
+
+_STOP_WORDS = {
+    "in", "on", "at", "to", "for", "with", "by", "from", "as", "and", "or", "an", "the",
+    "programming", "language", "software", "development", "concepts", "concept",
+    "system", "systems", "design", "engineering", "tool", "tools", "basic", "basics",
+    "advanced", "fundamentals", "practice", "assignment", "test", "exam", "final",
+    "project", "learning", "understanding", "application", "data", "manage", "package",
+    "framework", "library", "standard", "c++", "cpp", "build", "full", "stack", "server",
+    "flow", "code", "core",
+}
+
+
 @router.get("/classes/{class_id}/syllabus", response_model=ClassSyllabusRoadmapRead)
 def class_syllabus_roadmap(
     class_id: str,
@@ -318,6 +373,73 @@ def class_syllabus_roadmap(
     from app.services import document_service
 
     doc, topic_outline, units = document_service.get_class_syllabus_roadmap(db, section.id)
+
+    unit_skills_map: dict[uuid.UUID, list[UnitSkillRead]] = {u.id: [] for u in units}
+    if units:
+        class_skills = (
+            db.query(ClassSkill)
+            .filter(ClassSkill.class_id == section.id)
+            .all()
+        )
+        for cs in class_skills:
+            sk = db.query(Skill).filter(Skill.id == cs.skill_id).first()
+            if not sk:
+                continue
+            concepts = _SKILL_CONCEPT_MAP.get(sk.code, [])
+            if not concepts:
+                concepts = [
+                    w for w in re.findall(r"[a-z0-9#+]{3,}", sk.name.lower())
+                    if w not in _STOP_WORDS
+                ]
+
+            best_u, best_score = None, 0
+            for u in units:
+                desc = (u.description or "").lower()
+                title = u.unit_title.lower()
+                content = (u.content or "").lower()
+                for cpt in concepts:
+                    if cpt in desc:
+                        score = 60
+                        if score > best_score:
+                            best_score, best_u = score, u
+                    elif cpt in content:
+                        score = 30
+                        if score > best_score:
+                            best_score, best_u = score, u
+                    elif cpt in title:
+                        score = 25
+                        if score > best_score:
+                            best_score, best_u = score, u
+
+            if not best_u:
+                best_u = units[0]
+
+            from app.services.skill_taxonomy_service import evaluate_skill_proficiency
+
+            eval_res = evaluate_skill_proficiency(
+                course_code=section.code,
+                course_name=section.name,
+                unit_number=best_u.unit_number,
+                unit_title=best_u.unit_title,
+                unit_description=best_u.description,
+                unit_content=best_u.content,
+                skill_name=sk.name,
+                skill_code=sk.code,
+            )
+
+            unit_skills_map[best_u.id].append(
+                UnitSkillRead(
+                    skill_id=sk.id,
+                    skill_name=sk.name,
+                    level=eval_res.level_badge,
+                    level_index=eval_res.level_index,
+                    is_starred=cs.is_starred,
+                )
+            )
+
+        for skills_list in unit_skills_map.values():
+            skills_list.sort(key=lambda s: (not s.is_starred, s.skill_name))
+
     return ClassSyllabusRoadmapRead(
         class_id=section.id,
         document_id=doc.id if doc else None,
@@ -330,6 +452,7 @@ def class_syllabus_roadmap(
                 unit_title=u.unit_title,
                 description=u.description,
                 content=u.content,
+                skills=unit_skills_map.get(u.id, []),
             )
             for u in units
         ],

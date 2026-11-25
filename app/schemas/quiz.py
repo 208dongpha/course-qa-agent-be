@@ -764,6 +764,10 @@ class QuizGenerateBlueprintRequest(BaseModel):
     target_levels: list[BloomLevel] = Field(
         default=["NOVICE", "BEGINNER", "COMPETENT", "PROFICIENT", "MASTER"]
     )
+    target_skill_level: int | str | None = Field(
+        default=None,
+        description="Maximum competency ceiling level (0..4 or Dreyfus level string: NO_EXPERIENCE, BASIC, INTERMEDIATE, ADVANCED, EXPERT)",
+    )
     questions_per_level: int = Field(default=3, ge=1, le=20)
     custom_distribution: list[BlueprintSkillCell] | None = None
     question_types: list[QuestionType] | None = None

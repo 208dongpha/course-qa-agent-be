@@ -97,10 +97,6 @@ def get_blueprint_availability(db: Session, class_id: uuid.UUID) -> BlueprintAva
         raw_counts[(skill_id, str(difficulty).upper())] = count
 
     levels_to_report = [
-        "REMEMBER",
-        "UNDERSTAND",
-        "APPLY",
-        "ANALYZE",
         "NO_EXPERIENCE",
         "BASIC",
         "INTERMEDIATE",
@@ -175,6 +171,10 @@ def _bank_question_payload(bank_question: Any) -> dict[str, Any]:
                     "is_correct": bool(getattr(option, "is_correct", False)),
                 }
             )
+        if question_type == "MULTIPLE_CHOICE":
+            correct_count = sum(1 for opt in options if opt["is_correct"])
+            if correct_count <= 1:
+                question_type = "SINGLE_CHOICE"
 
     grading_config = getattr(bank_question, "grading_config", None)
     correct_answers: list[str] = []
@@ -225,14 +225,31 @@ def _candidate_from_bank(bank_question: Any) -> tuple[GeneratedQuestion, list[st
 def _matches_cell(bank_question: Any, *, class_id: uuid.UUID, cell: BlueprintSkillCell) -> bool:
     """Return whether a generated row belongs to the requested blueprint cell."""
 
-    if getattr(bank_question, "class_id", None) != class_id:
+    if str(getattr(bank_question, "class_id", None) or "") != str(class_id):
         return False
-    if getattr(bank_question, "skill_id", None) != cell.skill_id:
+    if str(getattr(bank_question, "skill_id", None) or "") != str(cell.skill_id):
         return False
     difficulty = str(getattr(bank_question, "difficulty", "") or "").upper()
     cell_diff = str(cell.difficulty).upper()
     equiv = EQUIVALENT_DIFFICULTIES.get(cell_diff, {cell_diff})
     return difficulty in equiv or difficulty == cell_diff
+
+
+DREYFUS_LADDER_ORDER = (
+    "NO_EXPERIENCE",
+    "BASIC",
+    "INTERMEDIATE",
+    "ADVANCED",
+    "EXPERT",
+)
+
+BLOOM_LADDER_WEIGHTS: dict[str, list[tuple[str, float]]] = {
+    "NO_EXPERIENCE": [("NO_EXPERIENCE", 1.0)],
+    "BASIC": [("NO_EXPERIENCE", 0.4), ("BASIC", 0.6)],
+    "INTERMEDIATE": [("NO_EXPERIENCE", 0.20), ("BASIC", 0.30), ("INTERMEDIATE", 0.50)],
+    "ADVANCED": [("NO_EXPERIENCE", 0.15), ("BASIC", 0.25), ("INTERMEDIATE", 0.30), ("ADVANCED", 0.30)],
+    "EXPERT": [("NO_EXPERIENCE", 0.10), ("BASIC", 0.20), ("INTERMEDIATE", 0.25), ("ADVANCED", 0.25), ("EXPERT", 0.20)],
+}
 
 
 def _collect_cell_questions(
@@ -244,6 +261,7 @@ def _collect_cell_questions(
     accepted: Sequence[_ValidatedQuestion],
     req: QuizGenerateBlueprintRequest,
     user_id: uuid.UUID,
+    bank_limit: int | None = None,
 ) -> list[_ValidatedQuestion]:
     """Validate the bank pool for one cell and refill missing slots with bounded generation."""
 
@@ -293,7 +311,9 @@ def _collect_cell_questions(
             if len(cell_questions) >= needed:
                 break
 
-    validate([_candidate_from_bank(bank_question) for bank_question in available], needed)
+    # 80/20 Rule: limit initial bank intake to bank_limit if specified
+    bank_take = needed if bank_limit is None else min(needed, max(0, bank_limit))
+    validate([_candidate_from_bank(bank_question) for bank_question in available], bank_take)
 
     attempts = 0
     while (
@@ -351,9 +371,33 @@ def _collect_cell_questions(
         validate(candidates, missing)
 
     if len(cell_questions) < needed:
-        # If still missing due to strict type filtering, fill remaining with any available valid candidate
+        # Re-query all bank questions (including freshly generated ones) for this cell
+        equiv = EQUIVALENT_DIFFICULTIES.get(difficulty, {difficulty})
+        fresh_stmt = select(BankQuestion).where(
+            BankQuestion.class_id == class_id,
+            BankQuestion.skill_id == cell.skill_id,
+            func.upper(BankQuestion.difficulty).in_([d.upper() for d in equiv]),
+        )
+        if req.question_types:
+            fresh_stmt = fresh_stmt.where(BankQuestion.question_type.in_(req.question_types))
+        fresh_available = list(db.scalars(fresh_stmt).all())
+
         validate(
-            [_candidate_from_bank(bank_question) for bank_question in available],
+            [_candidate_from_bank(bank_question) for bank_question in fresh_available],
+            needed - len(cell_questions),
+            relax_type_quota=True,
+        )
+
+    # If still missing and question_types was filtered, relax question_types filter to prevent failure
+    if len(cell_questions) < needed:
+        fresh_stmt_all_types = select(BankQuestion).where(
+            BankQuestion.class_id == class_id,
+            BankQuestion.skill_id == cell.skill_id,
+            func.upper(BankQuestion.difficulty).in_([d.upper() for d in equiv]),
+        )
+        all_types_available = list(db.scalars(fresh_stmt_all_types).all())
+        validate(
+            [_candidate_from_bank(bank_question) for bank_question in all_types_available],
             needed - len(cell_questions),
             relax_type_quota=True,
         )
@@ -398,10 +442,17 @@ def _persist_blueprint_quiz(
 
         for index, draft in enumerate(questions):
             payload = draft.payload
+            q_type = str(payload.question_type).upper()
+            if q_type == "MULTIPLE_CHOICE":
+                correct_count = sum(
+                    1 for opt in list(payload.options) if getattr(opt, "is_correct", False)
+                )
+                if correct_count <= 1:
+                    q_type = "SINGLE_CHOICE"
             question = QuizQuestion(
                 quiz_id=quiz.id,
                 skill_id=draft.skill_id,
-                question_type=payload.question_type,
+                question_type=q_type,
                 question=payload.question,
                 points=payload.points,
                 difficulty=draft.difficulty,
@@ -469,6 +520,29 @@ def generate_quiz_from_blueprint(
     cells_to_sample: list[BlueprintSkillCell] = []
     if req.custom_distribution:
         cells_to_sample = list(req.custom_distribution)
+    elif req.target_skill_level is not None:
+        raw_level = req.target_skill_level
+        target_level_str = "INTERMEDIATE"
+        if isinstance(raw_level, int) and 0 <= raw_level < len(DREYFUS_LADDER_ORDER):
+            target_level_str = DREYFUS_LADDER_ORDER[raw_level]
+        elif isinstance(raw_level, str):
+            clean = raw_level.strip().upper()
+            target_level_str = clean if clean in BLOOM_LADDER_WEIGHTS else "INTERMEDIATE"
+
+        weights = BLOOM_LADDER_WEIGHTS.get(target_level_str, BLOOM_LADDER_WEIGHTS["INTERMEDIATE"])
+        num_skills = max(1, len(req.target_skill_ids))
+        total_q = max(num_skills, req.questions_per_level * num_skills)
+        for lvl, weight in weights:
+            lvl_count = max(1, round(total_q * weight))
+            q_per_skill = max(1, lvl_count // num_skills)
+            for skill_id in req.target_skill_ids:
+                cells_to_sample.append(
+                    BlueprintSkillCell(
+                        skill_id=skill_id,
+                        difficulty=lvl,
+                        count=q_per_skill,
+                    )
+                )
     else:
         for skill_id in req.target_skill_ids:
             for lvl in req.target_levels:
@@ -483,10 +557,54 @@ def generate_quiz_from_blueprint(
     if not cells_to_sample:
         raise ValueError("No blueprint cells specified for quiz generation.")
 
+    # Compute 80/20 bank quota per cell (80% from bank, 20% fresh AI generated)
+    total_requested = sum(c.count for c in cells_to_sample)
+
+    # If question types are selected without explicit per-type counts, auto-distribute using realistic exam weights (65% Single, 20% Multi, 15% Fill)
+    if not req.type_distribution and req.question_types:
+        base_weights = {
+            "SINGLE_CHOICE": 0.65,
+            "MULTIPLE_CHOICE": 0.20,
+            "FILL_IN_BLANK": 0.15,
+        }
+        active_types = [str(qt).upper() for qt in req.question_types]
+        total_w = sum(base_weights.get(qt, 1.0 / len(active_types)) for qt in active_types) or 1.0
+
+        raw_dist = []
+        for qt in active_types:
+            norm_w = base_weights.get(qt, 1.0 / len(active_types)) / total_w
+            exact = total_requested * norm_w
+            fl = int(exact)
+            rem = exact - fl
+            raw_dist.append({"type": qt, "floor": fl, "remainder": rem})
+
+        allocated = sum(item["floor"] for item in raw_dist)
+        missing = total_requested - allocated
+        diffs = sorted(raw_dist, key=lambda x: x["remainder"], reverse=True)
+        bonus_types = {diffs[i]["type"] for i in range(min(max(0, missing), len(diffs)))}
+
+        req.type_distribution = {
+            item["type"]: item["floor"] + (1 if item["type"] in bonus_types else 0)
+            for item in raw_dist
+        }
+
+    cell_bank_limits: list[int] = []
+    if not req.auto_generate_missing:
+        cell_bank_limits = [c.count for c in cells_to_sample]
+    else:
+        global_bank_quota = round(total_requested * 0.8)
+        raw = [c.count * 0.8 for c in cells_to_sample]
+        floored = [int(r) for r in raw]
+        rem = global_bank_quota - sum(floored)
+        diffs = sorted(range(len(raw)), key=lambda i: raw[i] - floored[i], reverse=True)
+        for i in range(min(max(0, rem), len(diffs))):
+            floored[diffs[i]] += 1
+        cell_bank_limits = floored
+
     chosen_questions: list[_ValidatedQuestion] = []
 
     # 2. Validate each cell's bank pool and fill shortfalls from the same cell
-    for cell in cells_to_sample:
+    for idx, cell in enumerate(cells_to_sample):
         difficulty = str(cell.difficulty).upper()
         equiv = EQUIVALENT_DIFFICULTIES.get(difficulty, {difficulty})
         bank_query = (
@@ -524,6 +642,7 @@ def generate_quiz_from_blueprint(
                 accepted=chosen_questions,
                 req=req,
                 user_id=user_id,
+                bank_limit=cell_bank_limits[idx] if idx < len(cell_bank_limits) else None,
             )
         )
 

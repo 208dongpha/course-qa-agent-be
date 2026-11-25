@@ -9,6 +9,7 @@ if TYPE_CHECKING:
     from app.models.quiz import QuizQuestion
 
 from sqlalchemy import (
+    Boolean,
     CheckConstraint,
     DateTime,
     ForeignKey,
@@ -162,6 +163,9 @@ class ClassSkill(Base):
     )
     skill_id: Mapped[uuid.UUID] = mapped_column(
         Uuid, ForeignKey("skill.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    is_starred: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default="0", nullable=False
     )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False

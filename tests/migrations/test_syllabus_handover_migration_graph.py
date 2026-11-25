@@ -22,7 +22,8 @@ SKILL_TAXONOMY_REVISION = "0053_global_skill_taxonomy"
 SKILL_BANK_REVISION = "0054_seed_skill_bank"
 CHAT_CURSOR_REVISION = "0055_chat_cursor_pagination"
 SKILL_SYNC_REVISION = "0056_sync_skill_levels"
-HEAD_REVISION = "0057_student_skill_attainment"
+STUDENT_SKILL_ATTAINMENT_REVISION = "0057_student_skill_attainment"
+HEAD_REVISION = "0058_class_skill_is_starred"
 
 BASELINE_DDL = (
     'CREATE TABLE "user" (id CHAR(32) PRIMARY KEY)',
@@ -307,7 +308,9 @@ def test_graph_is_a_single_merge_head():
 
     assert script.get_heads() == [HEAD_REVISION]
     head = script.get_revision(HEAD_REVISION)
-    assert head.down_revision == SKILL_SYNC_REVISION
+    assert head.down_revision == STUDENT_SKILL_ATTAINMENT_REVISION
+    student_skill = script.get_revision(STUDENT_SKILL_ATTAINMENT_REVISION)
+    assert student_skill.down_revision == SKILL_SYNC_REVISION
     skill_sync = script.get_revision(SKILL_SYNC_REVISION)
     assert skill_sync.down_revision == CHAT_CURSOR_REVISION
     chat_cursor = script.get_revision(CHAT_CURSOR_REVISION)

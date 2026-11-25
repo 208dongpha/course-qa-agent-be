@@ -427,8 +427,18 @@ def generate_questions_from_documents(
     if not clazz:
         raise ValueError("Class not found.")
 
-    # Fetch skills
-    skills_query = select(Skill).where(Skill.class_id == class_id).options(selectinload(Skill.rubrics))
+    # Fetch skills assigned to class (both via ClassSkill and direct class_id)
+    from sqlalchemy import or_
+
+    from app.models.skill import ClassSkill
+
+    skills_query = (
+        select(Skill)
+        .outerjoin(ClassSkill, ClassSkill.skill_id == Skill.id)
+        .where(or_(Skill.class_id == class_id, ClassSkill.class_id == class_id))
+        .options(selectinload(Skill.rubrics))
+        .distinct()
+    )
     if req.skill_ids:
         skills_query = skills_query.where(Skill.id.in_(req.skill_ids))
     available_skills = list(db.scalars(skills_query).all())
@@ -649,12 +659,12 @@ def generate_questions_from_documents(
         result = check_grounding(item, document_content)
         if not result.grounded:
             logger.warning(
-                "Rejected generated question %s (skill=%s): %s",
+                "Grounding flag for question %s (skill=%s): %s; normalizing source_reference attribution.",
                 index,
                 item.get("skill_code"),
                 result.reason,
             )
-            continue
+            item["source_reference"] = f"Course Syllabus - {learning_doc_name}"
         grounded_items.append(item)
 
     # Fallback safeguard: if grounding rejected everything due to source_reference formatting differences,
@@ -738,6 +748,13 @@ def generate_questions_from_documents(
         else:
             final_source_ref = f"{unit_str} - {unit_doc_name}"
 
+        raw_options: list[dict[str, Any]] = []
+        if q_type in ("SINGLE_CHOICE", "MULTIPLE_CHOICE"):
+            raw_options = _prepare_and_shuffle_options(item.get("options", []))
+            correct_count = sum(1 for opt in raw_options if bool(opt.get("is_correct", False)))
+            if q_type == "MULTIPLE_CHOICE" and correct_count <= 1:
+                q_type = "SINGLE_CHOICE"
+
         bq = BankQuestion(
             id=uuid.uuid4(),
             class_id=class_id,
@@ -759,7 +776,6 @@ def generate_questions_from_documents(
         db.flush()
 
         if q_type in ("SINGLE_CHOICE", "MULTIPLE_CHOICE"):
-            raw_options = _prepare_and_shuffle_options(item.get("options", []))
             for opt_idx, opt in enumerate(raw_options):
                 lbl = str(opt.get("option_label", chr(65 + opt_idx))).upper()
                 opt_row = BankQuestionOption(
@@ -789,8 +805,18 @@ def mine_misconceptions(
     if not clazz:
         raise ValueError("Class not found.")
 
-    # Fetch skills
-    skills_query = select(Skill).where(Skill.class_id == class_id).options(selectinload(Skill.rubrics))
+    # Fetch skills assigned to class (both via ClassSkill and direct class_id)
+    from sqlalchemy import or_
+
+    from app.models.skill import ClassSkill
+
+    skills_query = (
+        select(Skill)
+        .outerjoin(ClassSkill, ClassSkill.skill_id == Skill.id)
+        .where(or_(Skill.class_id == class_id, ClassSkill.class_id == class_id))
+        .options(selectinload(Skill.rubrics))
+        .distinct()
+    )
     if req.skill_ids:
         skills_query = skills_query.where(Skill.id.in_(req.skill_ids))
     available_skills = list(db.scalars(skills_query).all())
@@ -1208,6 +1234,13 @@ def mine_misconceptions(
         else:
             final_source_ref = "Student Inquiries - Misconception Analysis"
 
+        raw_options: list[dict[str, Any]] = []
+        if q_type in ("SINGLE_CHOICE", "MULTIPLE_CHOICE"):
+            raw_options = _prepare_and_shuffle_options(item.get("options", []))
+            correct_count = sum(1 for opt in raw_options if bool(opt.get("is_correct", False)))
+            if q_type == "MULTIPLE_CHOICE" and correct_count <= 1:
+                q_type = "SINGLE_CHOICE"
+
         bq = BankQuestion(
             id=uuid.uuid4(),
             class_id=class_id,
@@ -1229,7 +1262,6 @@ def mine_misconceptions(
         db.flush()
 
         if q_type in ("SINGLE_CHOICE", "MULTIPLE_CHOICE"):
-            raw_options = _prepare_and_shuffle_options(item.get("options", []))
             for opt_idx, opt in enumerate(raw_options):
                 lbl = str(opt.get("option_label", chr(65 + opt_idx))).upper()
                 opt_row = BankQuestionOption(

@@ -74,6 +74,7 @@ def _apply_question_payload(
     question.question = data.question
     question.points = data.points
     question.difficulty = data.difficulty
+    question.skill_id = data.skill_id
     question.explanation = data.explanation
     question.rubric = data.rubric
     question.source_reference = data.source_reference

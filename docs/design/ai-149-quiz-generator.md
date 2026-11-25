@@ -192,7 +192,20 @@ Content-Type: application/json
    - `option.is_correct = False`
 3. **Verification Suite:**
    - `tests/quizzes/test_quiz_generator.py`: 5/5 passed.
-   - `tests/quizzes/`: 83/83 passed.
-   - `tests/test_alembic_revision_ids.py`: passed.
+   - `tests/quizzes/`: 149/149 passed.
+   - `tests/test_alembic_revision_ids.py`: 2/2 passed.
+   - `tests/test_health.py`: 4/4 passed.
    - `ruff check .`: 0 errors.
+
+---
+
+## 6. Refactoring Summary (AI-149)
+
+| Scope | Changes |
+|---|---|
+| **Level 0 Taxonomy** | Fixed level 0 default to `NO_EXPERIENCE`; eliminated cryptic abbreviations (`CPP_STL`, `ANSWER_GUESSABLE`). |
+| **Blueprint Synthesis** | Added on-the-fly fallback generation when bank questions are insufficient for target cognitive tiers. |
+| **Class Skill Star** | Added `is_starred` column, star toggle endpoint, and curriculum recommendation API. |
+| **Grading & Tests** | Standardized 70% passing threshold default and aligned attempt history test fixtures. |
+| **Code Quality** | Cleaned and sorted imports via Ruff (PEP 8); 100% CI test suite passing. |
 

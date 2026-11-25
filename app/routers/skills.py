@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import re
 import uuid
 from typing import Annotated
 
@@ -16,6 +17,7 @@ from sqlalchemy.orm import Session, selectinload
 
 from app.core.deps import get_current_user, get_db, require_admin
 from app.models.course import Class
+from app.models.document import Document, SyllabusUnit
 from app.models.skill import ClassSkill, Skill, SkillGroup, SkillLevelRubric
 from app.models.user import User
 from app.schemas.skill import (
@@ -26,16 +28,25 @@ from app.schemas.skill import (
     SkillGroupCreate,
     SkillGroupRead,
     SkillGroupUpdate,
+    SkillLevelRubricCreate,
     SkillLevelRubricRead,
     SkillLevelRubricUpdate,
     SkillRead,
+    SkillRecommendationRead,
+    SkillRubricGenerateRequest,
+    SkillRubricGenerateResponse,
+    SkillStarPayload,
     SkillTreeGroup,
     SkillUpdate,
     StudentAchievementsRead,
     StudentClassSkillClassesRead,
 )
 from app.services import course_service, skill_profile_service, user_service
-from app.services.skill_taxonomy_service import normalize_skill_code
+from app.services.skill_taxonomy_service import (
+    evaluate_skill_proficiency,
+    generate_draft_rubrics,
+    normalize_skill_code,
+)
 
 DEFAULT_THRESHOLDS = {
     "NO_EXPERIENCE": 80,
@@ -73,7 +84,7 @@ def _require_class_teacher(db: Session, user: User, class_id: uuid.UUID) -> Clas
     )
 
 
-def _serialize_skill(db: Session, skill: Skill) -> SkillRead:
+def _serialize_skill(db: Session, skill: Skill, is_starred: bool = False) -> SkillRead:
     # Query integrated courses / classes
     stmt_courses = (
         select(Class, User.full_name, ClassSkill.created_at)
@@ -127,6 +138,7 @@ def _serialize_skill(db: Session, skill: Skill) -> SkillRead:
         display_id=display_id,
         group_id=skill.group_id,
         group_name=skill.group.name if skill.group else None,
+        is_starred=is_starred,
         code=skill.code,
         name=skill.name,
         domain=skill.domain,
@@ -261,6 +273,22 @@ def admin_list_skills(
 
     skills.sort(key=sort_key)
     return [_serialize_skill(db, s) for s in skills]
+
+
+@admin_skills_router.post("/generate-rubric", response_model=SkillRubricGenerateResponse)
+def admin_generate_rubric(payload: SkillRubricGenerateRequest) -> SkillRubricGenerateResponse:
+    """Generate draft 5-level Dreyfus rubrics for a skill before final approval."""
+    rubrics_data = generate_draft_rubrics(
+        name=payload.name,
+        classification=payload.classification,
+        domain=payload.domain,
+        sub_domain=payload.sub_domain,
+        skill_family=payload.skill_family,
+        description=payload.description,
+    )
+    return SkillRubricGenerateResponse(
+        rubrics=[SkillLevelRubricCreate.model_validate(r) for r in rubrics_data]
+    )
 
 
 @admin_skills_router.post("", response_model=SkillRead, status_code=status.HTTP_201_CREATED)
@@ -508,6 +536,12 @@ def list_class_skills(
     )
     legacy_skills = list(db.scalars(stmt_legacy).all())
 
+    # 3. Build starred mapping
+    starred_rows = db.execute(
+        select(ClassSkill.skill_id, ClassSkill.is_starred).where(ClassSkill.class_id == class_id)
+    ).all()
+    starred_map = {row[0]: bool(row[1]) for row in starred_rows}
+
     seen_ids = set()
     combined: list[Skill] = []
     for s in assigned_skills + legacy_skills:
@@ -515,7 +549,7 @@ def list_class_skills(
             seen_ids.add(s.id)
             combined.append(s)
 
-    return [_serialize_skill(db, s) for s in combined]
+    return [_serialize_skill(db, s, is_starred=starred_map.get(s.id, False)) for s in combined]
 
 
 @router.post("/assign", response_model=list[SkillRead], status_code=status.HTTP_200_OK)
@@ -577,6 +611,269 @@ def unassign_skill_from_class(
         legacy.class_id = None
 
     db.commit()
+
+
+@router.patch("/{skill_id}/star", response_model=SkillRead)
+def toggle_skill_star(
+    class_id: uuid.UUID,
+    skill_id: uuid.UUID,
+    payload: SkillStarPayload | None = None,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+) -> SkillRead:
+    """Toggle or set is_starred status for a skill in this class."""
+    _require_class_teacher(db, user, class_id)
+
+    assignment = db.scalar(
+        select(ClassSkill).where(ClassSkill.class_id == class_id, ClassSkill.skill_id == skill_id)
+    )
+    if not assignment:
+        # If not assigned yet, automatically assign and star
+        assignment = ClassSkill(class_id=class_id, skill_id=skill_id, is_starred=True)
+        db.add(assignment)
+    else:
+        if payload and payload.is_starred is not None:
+            assignment.is_starred = payload.is_starred
+        else:
+            assignment.is_starred = not assignment.is_starred
+
+    db.commit()
+    db.refresh(assignment)
+
+    skill = db.scalar(
+        select(Skill)
+        .where(Skill.id == skill_id)
+        .options(selectinload(Skill.rubrics), selectinload(Skill.group))
+    )
+    if not skill:
+        raise HTTPException(status_code=404, detail="Skill not found")
+
+    return _serialize_skill(db, skill, is_starred=assignment.is_starred)
+
+
+@router.get("/recommendations", response_model=list[SkillRecommendationRead])
+def get_skill_recommendations(
+    class_id: uuid.UUID,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+) -> list[SkillRecommendationRead]:
+    """Analyze course syllabus and materials to recommend core skills for this class."""
+    _require_class_teacher(db, user, class_id)
+
+    clazz = db.scalar(select(Class).where(Class.id == class_id))
+    if not clazz:
+        raise HTTPException(status_code=404, detail="Class not found")
+
+    # Fetch syllabus units and documents
+    syllabus_units = list(
+        db.scalars(
+            select(SyllabusUnit).where(SyllabusUnit.class_id == class_id).order_by(SyllabusUnit.unit_number.asc())
+        ).all()
+    )
+    docs = list(
+        db.scalars(
+            select(Document).where(Document.class_id == class_id)
+        ).all()
+    )
+
+    # Assigned and starred sets
+    class_skills = list(
+        db.scalars(
+            select(ClassSkill).where(ClassSkill.class_id == class_id)
+        ).all()
+    )
+    assigned_ids = {cs.skill_id for cs in class_skills}
+    starred_ids = {cs.skill_id for cs in class_skills if cs.is_starred}
+
+    # All catalog skills
+    all_skills = list(
+        db.scalars(select(Skill).options(selectinload(Skill.group)).order_by(Skill.category, Skill.code)).all()
+    )
+
+    # Detect Course Technology Anchor (e.g., C++, Java, Python, AI) to prevent cross-language false matches
+    course_anchor_text = f"{clazz.code} {clazz.name}".lower()
+    for u in syllabus_units:
+        course_anchor_text += f" {u.unit_title} {u.description or ''}"
+
+    course_anchor = None
+    if any(k in course_anchor_text for k in ["c++", "cpp"]):
+        course_anchor = "CPP"
+    elif any(k in course_anchor_text for k in ["java", "spring", "jvm"]) and not any(k in course_anchor_text for k in ["javascript"]):
+        course_anchor = "JAVA"
+    elif any(k in course_anchor_text for k in ["python", "fastapi", "django"]):
+        course_anchor = "PYTHON"
+    elif any(k in course_anchor_text for k in ["prompt engineering", "chatgpt", "copilot", "ai for work", "notebooklm"]):
+        course_anchor = "AI_WORK"
+
+    # Specific curriculum concept keywords for precise outcome alignment
+    SKILL_CONCEPT_MAP: dict[str, list[str]] = {
+        "CPP_POINTERS_MEMORY": ["pointer", "pointers", "references", "reference", "dereference", "dynamic memory"],
+        "CPP_STL": ["stl", "vector", "std::string", "std::vector", "collections", "container", "iterator"],
+        "CPP_OOP_PILLARS": ["oop", "classes", "class", "inheritance", "polymorphism", "encapsulation"],
+        "CPP_VALGRIND": ["valgrind", "gdb", "debugging", "debugger", "debug"],
+        "CPP_CMAKE": ["cmake", "compiler flags", "compile", "c++17", "build tool"],
+        "SYSTEMS_MEMORY_MANAGEMENT_IN_C": ["memory management", "dynamic memory", "memory", "allocation", "stack and heap", "memory leak", "new and delete"],
+        "JAVA_OOP": ["oop", "classes", "inheritance", "polymorphism", "encapsulation", "java classes"],
+        "JAVA_MAVEN": ["maven", "pom.xml", "build lifecycle", "dependencies"],
+        "JAVA_GRADLE": ["gradle", "build.gradle", "task automation"],
+        "JAVA_SPRING_BOOT": ["spring boot", "dependency injection", "spring framework"],
+        "JAVA_HIBERNATE": ["hibernate", "jpa", "orm", "entity mapping"],
+        "JAVA_CONCURRENCY": ["jvm concurrency", "multithreading", "thread pool", "executor"],
+        "JAVA_SECURITY": ["spring security", "oauth2", "jwt", "authentication"],
+        "PY_FASTAPI": ["fastapi", "rest api", "pydantic", "uvicorn", "async api"],
+        "PY_DATA_ANALYSIS": ["data analysis", "numpy", "exploratory data analysis", "cleaning"],
+        "PY_PYTEST": ["pytest", "unit testing", "fixtures", "assertions"],
+        "PY_LANGCHAIN": ["langchain", "prompt engineering", "prompting", "agents", "llm chains", "copilot"],
+        "AI_KERAS": ["tensorflow", "keras", "deep learning", "neural networks"],
+        "AI_PYTORCH": ["pytorch", "deep learning", "tensors", "neural networks"],
+        "AI_SCIKIT_LEARN": ["scikit", "machine learning", "classification", "regression"],
+        "AI_RAG_PIPELINE": ["rag", "retrieval-augmented", "vector store", "embeddings"],
+        "AI_HUGGINGFACE": ["hugging face", "transformers", "pretrained models", "nlp"],
+        "AI_OLLAMA": ["ollama", "local llm", "chatgpt", "prompt engineering"],
+        "DEVOPS_GIT": ["git", "github", "version control", "commits", "repository", "copilot"],
+        "DEVOPS_DOCKER": ["docker", "containerization", "dockerfile", "containers"],
+    }
+
+    STOP_WORDS = {
+        "in", "on", "at", "to", "for", "with", "by", "from", "as", "and", "or", "an", "the",
+        "programming", "language", "software", "development", "concepts", "concept",
+        "system", "systems", "design", "engineering", "tool", "tools", "basic", "basics",
+        "advanced", "fundamentals", "practice", "assignment", "test", "exam", "final",
+        "project", "learning", "understanding", "application", "data", "manage", "package",
+        "framework", "library", "standard", "c++", "cpp", "build", "full", "stack", "server",
+        "flow", "code", "core",
+    }
+
+    recommendations: list[SkillRecommendationRead] = []
+
+    for skill in all_skills:
+        # Exclude skills that are already assigned to this class
+        if skill.id in assigned_ids:
+            continue
+
+        # 1. Strict Tech-Stack Boundary Check: reject incompatible language groups
+        group_code = skill.group.code if skill.group else ""
+        skill_name_lower = skill.name.lower()
+
+        if course_anchor == "CPP":
+            if group_code in ["JAVA", "PYTHON", "WEB_FRONTEND", "AI_ML", "DATABASE"]:
+                continue
+            if any(bad in skill_name_lower for bad in ["(java)", "(python)", "typescript", "react", "css", "sql", "linux shell"]):
+                continue
+        elif course_anchor == "JAVA":
+            if group_code in ["SYSTEMS", "PYTHON", "WEB_FRONTEND", "AI_ML"]:
+                continue
+            if any(bad in skill_name_lower for bad in ["(c++)", "(python)", "c/c++"]):
+                continue
+        elif course_anchor == "PYTHON":
+            if group_code in ["SYSTEMS", "JAVA", "WEB_FRONTEND"]:
+                continue
+        elif course_anchor == "AI_WORK":
+            if group_code in ["SYSTEMS", "JAVA", "WEB_FRONTEND", "DATABASE"]:
+                continue
+            if any(bad in skill_name_lower for bad in ["(c++)", "(java)", "c/c++", "socket", "linux shell", "ansible", "terraform"]):
+                continue
+
+        # 2. Extract distinctive concept keywords
+        concepts = SKILL_CONCEPT_MAP.get(skill.code, [])
+        if not concepts:
+            concepts = [w for w in re.findall(r"[a-z0-9#+]{3,}", skill_name_lower) if w not in STOP_WORDS]
+        if not concepts:
+            continue
+
+        best_unit: SyllabusUnit | None = None
+        best_score = 0
+        matched_concept = None
+        matched_outcome_evidence = None
+
+        for u in syllabus_units:
+            outcome_desc = (u.description or "").lower()
+            title_text = u.unit_title.lower()
+            content_text = u.content.lower()
+
+            for c in concepts:
+                # Direct outcome description match has highest priority (Chuẩn đầu ra)
+                if c in outcome_desc:
+                    score = 60
+                    if score > best_score:
+                        best_score = score
+                        best_unit = u
+                        matched_concept = c
+                        matched_outcome_evidence = f"Unit outcome: '{u.description}'"
+                # Session topic match
+                elif c in content_text:
+                    score = 30
+                    if score > best_score:
+                        best_score = score
+                        best_unit = u
+                        matched_concept = c
+                        matched_outcome_evidence = f"Session topic matching '{c}'"
+                # Unit title match
+                elif c in title_text:
+                    score = 25
+                    if score > best_score:
+                        best_score = score
+                        best_unit = u
+                        matched_concept = c
+                        matched_outcome_evidence = f"Unit title '{u.unit_title}'"
+
+        if best_unit and best_score >= 25:
+            unit_number = best_unit.unit_number
+            unit_title = f"Unit {best_unit.unit_number}: {best_unit.unit_title}"
+            matched_doc_name = (
+                best_unit.document.file_name if best_unit.document else (docs[0].file_name if docs else "Course Syllabus")
+            )
+
+            eval_res = evaluate_skill_proficiency(
+                course_code=clazz.code,
+                course_name=clazz.name,
+                unit_number=unit_number,
+                unit_title=best_unit.unit_title,
+                unit_description=best_unit.description,
+                unit_content=best_unit.content,
+                skill_name=skill.name,
+                skill_code=skill.code,
+            )
+
+            evidence_text = matched_outcome_evidence or f"matches '{matched_concept}'"
+            reason = f"Directly aligned with {unit_title} ({evidence_text}). Target milestone: {eval_res.level_title}."
+            progression = f"Completing {unit_title} achieves {eval_res.level_title} ({eval_res.level_sub}). {eval_res.reason}"
+
+            recommendations.append(
+                SkillRecommendationRead(
+                    skill_id=skill.id,
+                    skill_code=skill.code,
+                    skill_name=skill.name,
+                    display_id=skill.display_id,
+                    domain=skill.domain,
+                    sub_domain=skill.sub_domain,
+                    skill_family=skill.skill_family,
+                    category=skill.category,
+                    description=skill.description,
+                    match_score=best_score,
+                    matched_document=matched_doc_name,
+                    target_unit_number=unit_number,
+                    target_unit_title=unit_title,
+                    target_level=eval_res.level_key,
+                    target_level_index=eval_res.level_index,
+                    target_level_title=eval_res.level_title,
+                    target_level_sub=eval_res.level_sub,
+                    level_progression=progression,
+                    reason=reason,
+                    is_assigned=skill.id in assigned_ids,
+                    is_starred=skill.id in starred_ids,
+                )
+            )
+
+    # Sort primarily by target unit number (pedagogical progression), then display_id
+    recommendations.sort(
+        key=lambda r: (
+            r.target_unit_number if r.target_unit_number is not None else 999,
+            int(r.display_id) if r.display_id and r.display_id.isdigit() else 9999,
+            r.skill_name,
+        )
+    )
+    return recommendations[:8]
 
 
 # ============================================================================
