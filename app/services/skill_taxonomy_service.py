@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import logging
 import re
 import unicodedata
+from dataclasses import dataclass
 from decimal import Decimal
 from typing import Any
 
 from app.models.quiz import SKILL_LEVELS
+
+logger = logging.getLogger(__name__)
 
 # Bảng ánh xạ ký tự đặc biệt phổ biến trong lập trình
 SPECIAL_CHAR_MAP = {
@@ -279,3 +283,292 @@ def evaluate_skill_taxonomy(
         },
         "skills": report_skills,
     }
+
+
+def generate_draft_rubrics(
+    name: str,
+    classification: str | None = None,
+    domain: str | None = None,
+    sub_domain: str | None = None,
+    skill_family: str | None = None,
+    description: str | None = None,
+) -> list[dict[str, Any]]:
+    """Generate 5-level Dreyfus rubric criteria for a skill (AI or contextual heuristics)."""
+    try:
+        import json
+
+        from langchain_core.messages import HumanMessage, SystemMessage
+
+        from app.services.llm.provider import get_llm_model
+
+        llm = get_llm_model()
+        sys_msg = SystemMessage(
+            content=(
+                "You are an expert curriculum architect and technical evaluator. "
+                "Your objective is to generate highly specific, pedagogically rigorous 5-level Dreyfus rubrics "
+                "tailored directly to the provided skill, incorporating the exact technical keywords, concepts, "
+                "tools, and principles described in the prompt. Avoid generic boilerplate descriptions.\n\n"
+                "The 5 canonical levels MUST be strictly labeled as:\n"
+                "1. NO_EXPERIENCE: Fixed canonical standard. The description MUST be exactly: 'The individual with no experience or no understanding to perform the task.'\n"
+                "2. BASIC: Grasps fundamental syntax and basic concepts, can follow guided tutorials or boilerplate under supervision.\n"
+                "3. INTERMEDIATE: Working competency, can independently build standard implementations and troubleshoot common issues.\n"
+                "4. ADVANCED: In-depth practical mastery, designs robust architectures, optimizes performance, handles complex edge cases, and mentors.\n"
+                "5. EXPERT: Authoritative mastery, defines industry or systemic standards, solves critical complex failures, pioneers new patterns.\n\n"
+                "Return STRICTLY a JSON object with a single key 'rubrics' containing a list of 5 objects:\n"
+                "- 'level': Exactly one of ['NO_EXPERIENCE', 'BASIC', 'INTERMEDIATE', 'ADVANCED', 'EXPERT']\n"
+                "- 'description': Highly specific, articulate 2-3 sentence assessment criteria describing what the learner can/cannot do using the specific keywords, technologies, and concepts of this skill.\n"
+                "- 'threshold_pct': Integer [80 for NO_EXPERIENCE, 75 for BASIC, 70 for INTERMEDIATE, 65 for ADVANCED, 60 for EXPERT]"
+            )
+        )
+        user_prompt = (
+            f"Competency/Skill Name: {name}\n"
+            f"Classification: {classification or 'Technical Skill'}\n"
+            f"Domain: {domain or 'N/A'}\n"
+            f"Sub-domain: {sub_domain or 'N/A'}\n"
+            f"Skill Family: {skill_family or 'N/A'}\n"
+            f"Skill Context & Required Keywords: {description or 'N/A'}\n\n"
+            "Generate specific, context-rich Dreyfus rubric JSON:"
+        )
+        res = llm.invoke([sys_msg, HumanMessage(content=user_prompt)])
+        content = res.content
+        extracted_text = ""
+        if isinstance(content, str):
+            extracted_text = content
+        elif isinstance(content, list):
+            extracted_text = "".join(
+                p.get("text", "") if isinstance(p, dict) else str(p) for p in content
+            )
+        else:
+            extracted_text = str(content)
+
+        match = re.search(r"\{[\s\S]*\}", extracted_text)
+        if match:
+            data = json.loads(match.group(0))
+            raw_list = data.get("rubrics", [])
+            if len(raw_list) == 5:
+                canonical_order = ["NO_EXPERIENCE", "BASIC", "INTERMEDIATE", "ADVANCED", "EXPERT"]
+                threshold_defaults = {
+                    "NO_EXPERIENCE": 80,
+                    "BASIC": 75,
+                    "INTERMEDIATE": 70,
+                    "ADVANCED": 65,
+                    "EXPERT": 60,
+                }
+                normalized_rubrics = []
+                for idx, r in enumerate(raw_list):
+                    raw_lvl = str(r.get("level", "")).upper().replace(" ", "_")
+                    norm_lvl = LEVEL_NORMALIZATION.get(
+                        raw_lvl, canonical_order[idx] if idx < len(canonical_order) else "INTERMEDIATE"
+                    )
+                    pct = r.get("threshold_pct") or threshold_defaults.get(norm_lvl, 70)
+                    if norm_lvl == "NO_EXPERIENCE":
+                        desc_val = "The individual with no experience or no understanding to perform the task."
+                        pct = 80
+                    else:
+                        desc_val = str(r.get("description", "")).strip()
+                    normalized_rubrics.append(
+                        {
+                            "level": norm_lvl,
+                            "description": desc_val,
+                            "threshold_pct": int(pct),
+                        }
+                    )
+                return normalized_rubrics
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("Rubric AI generation fallback to heuristic: %s", exc)
+
+    # Contextual heuristic templates fallback
+    c_lower = (classification or "").lower()
+    is_tool = "tool" in c_lower
+    is_soft = "soft" in c_lower
+    clean_name = name.strip()
+
+    if is_tool:
+        return [
+            {
+                "level": "NO_EXPERIENCE",
+                "description": "The individual with no experience or no understanding to perform the task.",
+                "threshold_pct": 80,
+            },
+            {
+                "level": "BASIC",
+                "description": f"Understands the fundamental setup and basic command/interface of {clean_name}. Can carry out simple guided operations and use standard configurations with step-by-step assistance.",
+                "threshold_pct": 75,
+            },
+            {
+                "level": "INTERMEDIATE",
+                "description": f"Regularly and independently applies {clean_name} to day-to-day development or operational workflows. Effectively resolves routine tool errors and executes typical configurations.",
+                "threshold_pct": 70,
+            },
+            {
+                "level": "ADVANCED",
+                "description": f"Exhibits deep expertise in configuring, customizing, and automating {clean_name}. Capable of diagnosing complex operational anomalies, optimizing performance, and setting tool standards.",
+                "threshold_pct": 65,
+            },
+            {
+                "level": "EXPERT",
+                "description": f"Authoritative expert and technical lead for {clean_name}. Architects organization-wide deployment strategies, builds custom extensions, and guides best practices across teams.",
+                "threshold_pct": 60,
+            },
+        ]
+    elif is_soft:
+        return [
+            {
+                "level": "NO_EXPERIENCE",
+                "description": "The individual with no experience or no understanding to perform the task.",
+                "threshold_pct": 80,
+            },
+            {
+                "level": "BASIC",
+                "description": f"Demonstrates basic awareness of {clean_name}. Able to apply fundamental interpersonal techniques in familiar, low-pressure situations with ongoing guidance.",
+                "threshold_pct": 75,
+            },
+            {
+                "level": "INTERMEDIATE",
+                "description": f"Consistently and independently demonstrates {clean_name} across daily collaborative environments, navigating common team challenges and cross-functional communication.",
+                "threshold_pct": 70,
+            },
+            {
+                "level": "ADVANCED",
+                "description": f"Models exemplary {clean_name} under complex, ambiguous, or high-stakes conditions. Actively mentors colleagues and facilitates productive resolution of challenging dynamics.",
+                "threshold_pct": 65,
+            },
+            {
+                "level": "EXPERT",
+                "description": f"Recognized organizational champion in {clean_name}. Shapes team culture, develops behavioral standards, and influences organizational leadership effectively.",
+                "threshold_pct": 60,
+            },
+        ]
+    else:
+        return [
+            {
+                "level": "NO_EXPERIENCE",
+                "description": "The individual with no experience or no understanding to perform the task.",
+                "threshold_pct": 80,
+            },
+            {
+                "level": "BASIC",
+                "description": f"Understands the foundational purpose, core syntax, and basic use cases of {clean_name}. Can perform simple guided tasks and standard boilerplate code with supervisor guidance.",
+                "threshold_pct": 75,
+            },
+            {
+                "level": "INTERMEDIATE",
+                "description": f"Demonstrates a working understanding of {clean_name}. Able to independently build standard implementations, debug typical issues, and integrate components into broader solutions.",
+                "threshold_pct": 70,
+            },
+            {
+                "level": "ADVANCED",
+                "description": f"Exhibits deep practical and theoretical mastery of {clean_name}. Capable of designing complex modules, optimizing execution and resource usage, and handling critical edge cases.",
+                "threshold_pct": 65,
+            },
+            {
+                "level": "EXPERT",
+                "description": f"Mastery of {clean_name} with near-flawless architectural insight. Establishes standards, drives innovative production designs, and mentors senior practitioners.",
+                "threshold_pct": 60,
+            },
+        ]
+
+
+@dataclass
+class EvaluatedSkillProficiency:
+    level_key: str  # 'BASIC' | 'INTERMEDIATE' | 'ADVANCED'
+    level_index: int  # 1 | 2 | 3
+    level_badge: str  # 'Level 1' | 'Level 2' | 'Level 3'
+    level_title: str  # 'Level 1: Basic' | 'Level 2: Intermediate' | 'Level 3: Advanced'
+    level_sub: str  # Pedagogical competency focus
+    reason: str  # Explanation of why this level was assessed
+
+
+def evaluate_skill_proficiency(
+    course_code: str,
+    course_name: str,
+    unit_number: int,
+    unit_title: str,
+    unit_description: str | None,
+    unit_content: str | None,
+    skill_name: str,
+    skill_code: str,
+) -> EvaluatedSkillProficiency:
+    """Realistic pedagogical evaluation of skill proficiency level for a syllabus unit.
+
+    Aligns Bloom's cognitive depth and course academic level with Dreyfus ladder:
+    - 100-level courses (introductory): Capped at Level 2 (Intermediate).
+    - 200/300-level courses (intermediate/advanced): Capped at Level 3 (Advanced).
+    - Level 4 (Expert): Never awarded by individual semester courses; represents years of industry mastery.
+    """
+    full_course = f"{course_code} {course_name}".lower()
+    match = re.search(r"\b(\d{3})\b", course_code)
+    code_num = int(match.group(1)) if match else 101
+
+    is_intro = code_num < 200 or any(
+        k in full_course for k in ["intro", "introduction", "fundamental", "basic", "concept"]
+    )
+    is_advanced = code_num >= 300 or any(
+        k in full_course for k in ["advanced", "expert", "master", "fintech"]
+    )
+
+    # Academic course ceiling
+    course_ceiling = 2 if is_intro else (3 if is_advanced else 2)
+
+    desc_lower = (unit_description or "").lower()
+    title_lower = unit_title.lower()
+    content_lower = (unit_content or "").lower()
+    combined_unit_text = f"{title_lower} {desc_lower} {content_lower}"
+
+    l1_desc_keywords = [
+        "simple", "basic", "syntax", "types", "expressions", "console i/o",
+        "cin/cout", "branching", "iteration", "loops", "reusable functions",
+        "install", "setup", "overview", "theory", "guided", "intro",
+    ]
+    l2_desc_keywords = [
+        "implement", "classes", "class", "oop", "inheritance", "polymorphism",
+        "encapsulation", "pointers", "references", "dynamic memory", "data structures",
+        "collections", "stl", "mini project", "project", "console application",
+        "hands-on", "debug", "debugging", "valgrind", "gdb", "test and debug",
+        "unit testing", "fastapi", "dataframe",
+    ]
+    l3_desc_keywords = [
+        "architect", "architecture", "optimize", "optimization", "distributed",
+        "concurrency", "multithreading", "high-performance", "production", "scalable",
+        "security audit", "deep learning pipeline",
+    ]
+
+    # Toolchain setup / basic build skills in Unit 1 default to Level 1
+    if skill_code in ["CPP_CMAKE", "DEVOPS_GIT"] and unit_number == 1:
+        raw_level = 1
+        level_rationale = "Foundational toolchain setup & compiler execution."
+    elif any(k in desc_lower for k in l3_desc_keywords) and not is_intro:
+        raw_level = 3
+        level_rationale = "Advanced system architecture, concurrency, or performance optimization."
+    elif any(k in desc_lower for k in l2_desc_keywords):
+        raw_level = 2
+        level_rationale = "Working knowledge: Practical coding, OOP implementation, or debugging."
+    elif any(k in title_lower for k in ["oop", "structures", "project", "practice", "application"]):
+        raw_level = 2
+        level_rationale = "Applied practical project and data structures."
+    elif any(k in desc_lower for k in l1_desc_keywords) or unit_number == 1:
+        raw_level = 1
+        level_rationale = "Foundational syntax recognition, basic definitions, and guided problem-solving."
+    elif any(k in combined_unit_text for k in l2_desc_keywords):
+        raw_level = 2
+        level_rationale = "Working knowledge: Standard templates and guided problem-solving."
+    else:
+        raw_level = 1
+        level_rationale = "Foundational concepts and guided steps."
+
+    final_idx = max(1, min(course_ceiling, raw_level))
+    level_map = {
+        1: ("BASIC", "Level 1", "Level 1: Basic", "Foundational Syntax & Recall"),
+        2: ("INTERMEDIATE", "Level 2", "Level 2: Intermediate", "Working Knowledge & Practical Implementation"),
+        3: ("ADVANCED", "Level 3", "Level 3: Advanced", "Independent System Architecture & Optimization"),
+    }
+    key, badge, title, sub = level_map[final_idx]
+
+    return EvaluatedSkillProficiency(
+        level_key=key,
+        level_index=final_idx,
+        level_badge=badge,
+        level_title=title,
+        level_sub=sub,
+        reason=level_rationale,
+    )

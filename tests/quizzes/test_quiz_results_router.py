@@ -126,6 +126,7 @@ def _seed(db: Session) -> dict:
         creator_id=trainer.id,
         title="Auto-grade Quiz",
         passing_score=None,
+        passing_percentage=50.0,
         show_explanations=False,
         status="PUBLISHED",
     )

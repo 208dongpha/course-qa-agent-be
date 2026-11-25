@@ -143,6 +143,7 @@ class SkillRead(SkillBase):
     id: uuid.UUID
     group_id: uuid.UUID | None = None
     group_name: str | None = None
+    is_starred: bool = False
     created_at: datetime
     updated_at: datetime
     rubrics: list[SkillLevelRubricRead] = Field(default_factory=list)
@@ -163,8 +164,49 @@ class SkillTreeGroup(BaseModel):
 
 # --- Class Skill Association Schemas ---
 
+class SkillRubricGenerateRequest(BaseModel):
+    name: str = Field(min_length=1, max_length=255, description="Display name of the skill")
+    classification: str | None = None
+    domain: str | None = None
+    sub_domain: str | None = None
+    skill_family: str | None = None
+    description: str | None = None
+
+
+class SkillRubricGenerateResponse(BaseModel):
+    rubrics: list[SkillLevelRubricCreate]
+
+
 class ClassSkillAssignPayload(BaseModel):
     skill_ids: list[uuid.UUID] = Field(min_length=1, description="List of skill IDs to assign to the class")
+
+
+class SkillStarPayload(BaseModel):
+    is_starred: bool | None = Field(default=None, description="Explicit star state, or null to toggle")
+
+
+class SkillRecommendationRead(BaseModel):
+    skill_id: uuid.UUID
+    skill_code: str
+    skill_name: str
+    display_id: str | None = None
+    domain: str | None = None
+    sub_domain: str | None = None
+    skill_family: str | None = None
+    category: str
+    description: str | None = None
+    match_score: int | None = Field(default=None, description="Optional internal score")
+    matched_document: str | None = None
+    target_unit_number: int | None = None
+    target_unit_title: str | None = None
+    target_level: str = "BASIC"
+    target_level_index: int = 1
+    target_level_title: str = "Level 1: Basic"
+    target_level_sub: str | None = None
+    level_progression: str | None = None
+    reason: str
+    is_assigned: bool = False
+    is_starred: bool = False
 
 
 class ClassSkillRead(BaseModel):

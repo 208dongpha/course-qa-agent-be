@@ -136,6 +136,14 @@ class BankQuestion(Base):
         order_by="BankQuestionOption.order_index",
     )
 
+    @property
+    def skill_code(self) -> str | None:
+        return self.skill.code if self.skill else None
+
+    @property
+    def skill_name(self) -> str | None:
+        return self.skill.name if self.skill else None
+
 
 class BankQuestionOption(Base):
     """Choice option (A-F) for single and multiple choice bank questions."""
