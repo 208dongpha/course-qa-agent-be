@@ -266,6 +266,7 @@ class StudentClassSkillRead(BaseModel):
     code: str
     name: str
     group_name: str | None = None
+    description: str | None = None
     assessed: bool
     status: AttainmentStatus
     level: SkillLevel | None = None
