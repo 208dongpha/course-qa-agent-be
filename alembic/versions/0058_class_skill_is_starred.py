@@ -1,7 +1,7 @@
 """Add is_starred column to class_skill.
 
-Revision ID: 0057_class_skill_is_starred
-Revises: 0056_sync_skill_levels
+Revision ID: 0058_class_skill_is_starred
+Revises: 0057_student_skill_attainment
 Create Date: 2026-11-25
 """
 
@@ -9,8 +9,8 @@ import sqlalchemy as sa
 
 from alembic import op
 
-revision = "0057_class_skill_is_starred"
-down_revision = "0056_sync_skill_levels"
+revision = "0058_class_skill_is_starred"
+down_revision = "0057_student_skill_attainment"
 branch_labels = None
 depends_on = None
 

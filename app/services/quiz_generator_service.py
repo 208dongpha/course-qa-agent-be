@@ -11,11 +11,10 @@ import random
 import uuid
 from collections.abc import Sequence
 from dataclasses import dataclass, field
-from decimal import Decimal
 from typing import Any
 
 from sqlalchemy import func, select
-from sqlalchemy.orm import Session, selectinload
+from sqlalchemy.orm import Session, object_session, selectinload
 
 from app.models.course import Class
 from app.models.question_bank import BankQuestion
@@ -41,7 +40,7 @@ from app.services.quiz_validation import (
     ValidationSpec,
     validate_batch,
 )
-from app.services.skill_taxonomy_service import evaluate_skill_taxonomy
+from app.services.skill_evaluation import evaluate_quiz_skill_levels
 
 logger = logging.getLogger(__name__)
 
@@ -771,41 +770,21 @@ def swap_or_regenerate_question(
 def compute_skill_radar_report(
     quiz: Quiz,
     answers_by_qid: dict[uuid.UUID, Any],
+    *,
+    session: Session | None = None,
 ) -> list[SkillMasteryRadarItem]:
-    """Compute the multi-dimensional Dreyfus Skill Radar report for a quiz submission."""
-    items_by_skill: dict[str, dict[str, Any]] = {}
+    """Compute the Dreyfus radar with the same evaluation the profile persists.
 
-    for q in quiz.questions:
-        if not q.skill_id:
-            continue
-        code = q.skill.code if q.skill else str(q.skill_id)
-        name = q.skill.name if q.skill else code
-        if code not in items_by_skill:
-            items_by_skill[code] = {
-                "skill_id": q.skill_id,
-                "skill_name": name,
-                "answers": [],
-            }
-        ans = answers_by_qid.get(q.id)
-        earned = Decimal(str(ans.score_awarded or 0)) if ans else Decimal(0)
-        max_p = Decimal(str(q.points or 1.0))
-        diff = q.difficulty.upper() if q.difficulty else "NO_EXPERIENCE"
-        items_by_skill[code]["answers"].append(
-            {
-                "difficulty": diff,
-                "earned_pts": earned,
-                "max_pts": max_p,
-            }
-        )
-
-    if not items_by_skill:
-        return []
-
-    evaluated = evaluate_skill_taxonomy(items_by_skill)
-    skills_dict = evaluated.get("skills", {})
+    ``session`` defaults to the quiz's own session so rubric thresholds are
+    loaded from the database; callers may pass it explicitly when the quiz was
+    loaded elsewhere. ``evaluate_quiz_skill_levels`` is the single source of
+    truth shared with the AI-205 attainment writer.
+    """
+    db = session if session is not None else object_session(quiz)
+    evaluated = evaluate_quiz_skill_levels(db, quiz, answers_by_qid)
     radar_items: list[SkillMasteryRadarItem] = []
 
-    for code, res in skills_dict.items():
+    for res in evaluated.values():
         breakdown_dict = {}
         for lvl, b in res.get("level_breakdown", {}).items():
             breakdown_dict[lvl] = SkillMasteryLevelBreakdown(
@@ -825,8 +804,8 @@ def compute_skill_radar_report(
         radar_items.append(
             SkillMasteryRadarItem(
                 skill_id=str(res.get("skill_id", "")),
-                skill_code=code,
-                skill_name=res.get("skill_name", code),
+                skill_code=res.get("skill_code", ""),
+                skill_name=res.get("skill_name", res.get("skill_code", "")),
                 achieved_level=res.get("achieved_level", "NONE"),
                 ceiling_level=res.get("ceiling_level"),
                 percentage=res.get("radar_value", 0.0),

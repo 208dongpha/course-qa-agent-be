@@ -147,6 +147,11 @@ def seed_skill_bank(db: Session) -> None:
 
 def upgrade() -> None:
     bind = op.get_bind()
+    # 0041 pinned ck_skill_level_rubric_level to the old five level names, but
+    # this seed writes the standard names. 0056 widens the constraint, yet it
+    # runs after this revision, so drop it here or the INSERT is rejected.
+    if bind.dialect.name != "sqlite":
+        op.execute("ALTER TABLE skill_level_rubric DROP CONSTRAINT IF EXISTS ck_skill_level_rubric_level;")
     session = Session(bind=bind)
     try:
         seed_skill_bank(session)

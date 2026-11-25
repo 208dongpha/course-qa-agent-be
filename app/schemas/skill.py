@@ -21,6 +21,8 @@ SkillLevel = Literal[
     "MASTER",
 ]
 
+AttainmentStatus = Literal["NOT_ASSESSED", "NOT_ATTAINED", "ATTAINED"]
+
 LEVEL_NORMALIZATION = {
     "NOVICE": "NO_EXPERIENCE",
     "REMEMBER": "NO_EXPERIENCE",
@@ -217,3 +219,109 @@ class ClassSkillRead(BaseModel):
     skill_id: uuid.UUID
     created_at: datetime
     skill: SkillRead
+
+
+# --- AI-205: student profile and class attainment reads ---
+
+class AttainmentEvidenceRead(BaseModel):
+    """Evidence shown only to the owner of the attainment.
+
+    Score fields come from the stored attempt that earned the highest level;
+    they are optional because an attempt can be deleted or never carry totals.
+    """
+
+    class_id: uuid.UUID | None = None
+    class_code: str | None = None
+    class_name: str | None = None
+    quiz_title: str | None = None
+    score: float | None = None
+    max_score: float | None = None
+    percentage: float | None = None
+
+
+class StudentAchievementRead(BaseModel):
+    skill_id: uuid.UUID
+    code: str
+    name: str
+    group_name: str | None = None
+    level: SkillLevel
+    attained_at: datetime
+    evidence: AttainmentEvidenceRead | None = None
+
+
+class StudentAchievementsRead(BaseModel):
+    skills: list[StudentAchievementRead] = Field(default_factory=list)
+
+
+class StudentClassSkillRead(BaseModel):
+    """A class skill with the student's accumulated level.
+
+    ``status`` distinguishes never assessed from assessed-but-not-attained:
+    - NOT_ASSESSED: no graded attempt has included this skill yet.
+    - NOT_ATTAINED: at least one graded attempt included it, but no level passed.
+    - ATTAINED: the persisted highest level (never recomputed on GET).
+    """
+
+    skill_id: uuid.UUID
+    code: str
+    name: str
+    group_name: str | None = None
+    assessed: bool
+    status: AttainmentStatus
+    level: SkillLevel | None = None
+    attained_at: datetime | None = None
+
+
+class StudentClassSkillsRead(BaseModel):
+    class_id: uuid.UUID
+    class_code: str
+    class_name: str
+    semester: str
+    academic_year: str
+    skills: list[StudentClassSkillRead] = Field(default_factory=list)
+
+
+class StudentClassSkillClassesRead(BaseModel):
+    classes: list[StudentClassSkillsRead] = Field(default_factory=list)
+
+
+class ClassMatrixSkillRead(BaseModel):
+    skill_id: uuid.UUID
+    code: str
+    name: str
+    group_name: str | None = None
+
+
+class ClassMatrixStudentRead(BaseModel):
+    student_id: uuid.UUID
+    student_code: str | None = None
+    full_name: str
+
+
+class ClassMatrixCellRead(BaseModel):
+    skill_id: uuid.UUID
+    status: AttainmentStatus
+    level: SkillLevel | None = None
+
+
+class ClassMatrixRowRead(BaseModel):
+    student_id: uuid.UUID
+    levels: list[ClassMatrixCellRead] = Field(default_factory=list)
+
+
+class ClassSkillMatrixRead(BaseModel):
+    """Teacher view: global highest attained level per student/skill.
+
+    Cells intentionally carry the level only — no attempt, source class or
+    timestamp — so a trainer can never see evidence outside their own class.
+    """
+
+    class_id: uuid.UUID
+    class_code: str
+    class_name: str
+    skills: list[ClassMatrixSkillRead] = Field(default_factory=list)
+    students: list[ClassMatrixStudentRead] = Field(default_factory=list)
+    rows: list[ClassMatrixRowRead] = Field(default_factory=list)
+    page: int = 1
+    page_size: int = 50
+    total_students: int = 0

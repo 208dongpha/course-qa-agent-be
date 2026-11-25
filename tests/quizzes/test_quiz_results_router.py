@@ -543,7 +543,7 @@ def test_student_class_quiz_list_summarizes_own_attempts(
     assert row["title"] == "Auto-grade Quiz"
     assert row["question_count"] == 3
     assert row["total_points"] == 6.0
-    assert row["passing_score"] == 3.0
+    assert row["passing_score"] == 4.2  # 70% of 6.0
     assert row["attempt_count"] == 3
     assert row["submitted_count"] == 2
     assert row["has_in_progress"] is True

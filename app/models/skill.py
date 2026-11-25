@@ -173,3 +173,48 @@ class ClassSkill(Base):
 
     clazz: Mapped["Class"] = relationship("Class", back_populates="skills")
     skill: Mapped[Skill] = relationship("Skill", back_populates="class_assignments")
+
+
+class StudentSkillAttainment(Base):
+    """Highest assessed level a student has attained for one skill (AI-205).
+
+    One row per student/skill. ``level`` only moves up: a later attempt that
+    scores lower never overwrites the evidence of the attempt that earned the
+    current level. ``attempt_id``/``class_id``/``attained_at`` point at that
+    earning attempt; they are nullable only so deleting a quiz/class does not
+    erase the achievement itself.
+    """
+
+    __tablename__ = "student_skill_attainment"
+    __table_args__ = (
+        UniqueConstraint("student_id", "skill_id", name="uq_student_skill_attainment"),
+        CheckConstraint(
+            "level IN ('NO_EXPERIENCE', 'BASIC', 'INTERMEDIATE', 'ADVANCED', 'EXPERT')",
+            name="ck_student_skill_attainment_level",
+        ),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    student_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid, ForeignKey("user.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    skill_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid, ForeignKey("skill.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    level: Mapped[str] = mapped_column(String(20), nullable=False)
+    attempt_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid, ForeignKey("quiz_attempt.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    class_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid, ForeignKey("class.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    attained_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        server_default=func.now(),
+        onupdate=func.now(),
+        nullable=False,
+    )

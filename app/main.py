@@ -17,6 +17,7 @@ from app.core.logging import configure_logging
 from app.core.seed import seed_database
 from app.routers import holidays
 from app.routers.admin.router import router as admin_router
+from app.routers.analytics import router as analytics_router
 from app.routers.attendance import (
     router as attendance_router,
 )
@@ -37,7 +38,7 @@ from app.routers.quizzes import router as quizzes_router
 from app.routers.quizzes import student_router as student_quizzes_router
 from app.routers.quizzes.results import router as quiz_results_router
 from app.routers.quizzes.student_results import router as student_quiz_results_router
-from app.routers.skills import admin_skills_router, catalog_router
+from app.routers.skills import admin_skills_router, catalog_router, skill_profile_router
 from app.routers.skills import router as skills_router
 from app.routers.student.router import router as student_router
 from app.routers.tickets import router as tickets_router
@@ -136,6 +137,7 @@ app.add_middleware(
 # Per-Epic routers land here as sprints progress.
 app.include_router(auth_router)
 app.include_router(admin_router)
+app.include_router(analytics_router)
 app.include_router(chat_router)
 app.include_router(class_config_router)
 app.include_router(documents_router)
@@ -148,6 +150,7 @@ app.include_router(quiz_results_router)
 app.include_router(student_quiz_results_router)
 app.include_router(student_quizzes_router)
 app.include_router(skills_router)
+app.include_router(skill_profile_router)
 app.include_router(admin_skills_router)
 app.include_router(catalog_router)
 app.include_router(question_bank_router)

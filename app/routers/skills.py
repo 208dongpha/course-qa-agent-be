@@ -22,6 +22,7 @@ from app.models.skill import ClassSkill, Skill, SkillGroup, SkillLevelRubric
 from app.models.user import User
 from app.schemas.skill import (
     ClassSkillAssignPayload,
+    ClassSkillMatrixRead,
     SkillCourseRead,
     SkillCreate,
     SkillGroupCreate,
@@ -37,8 +38,10 @@ from app.schemas.skill import (
     SkillStarPayload,
     SkillTreeGroup,
     SkillUpdate,
+    StudentAchievementsRead,
+    StudentClassSkillClassesRead,
 )
-from app.services import course_service, user_service
+from app.services import course_service, skill_profile_service, user_service
 from app.services.skill_taxonomy_service import (
     evaluate_skill_proficiency,
     generate_draft_rubrics,
@@ -871,3 +874,65 @@ def get_skill_recommendations(
         )
     )
     return recommendations[:8]
+
+
+# ============================================================================
+# 4. Student profile & teacher attainment matrix (/api/skills)
+# ============================================================================
+
+skill_profile_router = APIRouter(prefix="/api/skills", tags=["skill-profile"])
+
+
+def _require_student(user: User) -> None:
+    role = (user_service.role_name_of(user) or "").upper()
+    if role != "STUDENT":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only a student can read their own skill profile.",
+        )
+
+
+@skill_profile_router.get("/me/achievements", response_model=StudentAchievementsRead)
+def my_skill_achievements(
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+) -> StudentAchievementsRead:
+    """Skills the caller actually attained; identity always comes from the token."""
+    _require_student(user)
+    return StudentAchievementsRead(
+        skills=skill_profile_service.list_student_achievements(db, user.id)
+    )
+
+
+@skill_profile_router.get("/me/classes", response_model=StudentClassSkillClassesRead)
+def my_class_skills(
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+) -> StudentClassSkillClassesRead:
+    """Assigned class skills, including skills the caller has not assessed yet."""
+    _require_student(user)
+    return StudentClassSkillClassesRead(
+        classes=skill_profile_service.list_student_class_skills(db, user.id)
+    )
+
+
+@skill_profile_router.get(
+    "/classes/{class_id}/matrix", response_model=ClassSkillMatrixRead
+)
+def class_skill_matrix(
+    class_id: uuid.UUID,
+    page: Annotated[int, Query(ge=1)] = 1,
+    page_size: Annotated[int, Query(ge=1, le=100)] = 50,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+) -> ClassSkillMatrixRead:
+    """Global attainment matrix for a class the caller teaches or administers."""
+    _require_class_teacher(db, user, class_id)
+    try:
+        return skill_profile_service.teacher_skill_matrix(
+            db, class_id, page=page, page_size=page_size
+        )
+    except LookupError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)
+        ) from exc
