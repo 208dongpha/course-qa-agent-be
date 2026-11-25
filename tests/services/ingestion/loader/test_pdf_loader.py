@@ -88,3 +88,18 @@ def test_pdf_loader_missing_file_raises_file_not_found(tmp_path: Path):
     missing_pdf = tmp_path / "missing.pdf"
     with pytest.raises(FileNotFoundError):
         pdf_loader(missing_pdf)
+
+
+def test_pdf_loader_reads_native_bookmark_destinations(tmp_path):
+    import pymupdf
+
+    path = tmp_path / "book.pdf"
+    with pymupdf.open() as doc:
+        for title in ("Overview", "Details"):
+            doc.new_page().insert_text((72, 100), title)
+        doc.set_toc([[1, "Overview", 1], [2, "Details", 2]])
+        doc.save(path)
+
+    result = pdf_loader(path, extract_images=False)
+    assert result["metadata"]["outline"] == [[1, "Overview", 1], [2, "Details", 2]]
+    assert "<!-- Page number: 2 -->" in result["markdown"]
