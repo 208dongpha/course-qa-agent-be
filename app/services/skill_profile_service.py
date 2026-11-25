@@ -256,6 +256,7 @@ def list_student_class_skills(
                     code=skill.code,
                     name=skill.name,
                     group_name=skill.group.name if skill.group else None,
+                    description=skill.description,
                     assessed=status != "NOT_ASSESSED",
                     status=status,
                     level=attainment.level if attainment else None,

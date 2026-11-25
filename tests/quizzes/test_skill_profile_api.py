@@ -100,13 +100,20 @@ def _class(db: Session, trainer: User, code: str, name: str) -> Class:
     return clazz
 
 
-def _skill(db: Session, group: SkillGroup, code: str) -> Skill:
+def _skill(
+    db: Session,
+    group: SkillGroup,
+    code: str,
+    *,
+    description: str | None = None,
+) -> Skill:
     skill = Skill(
         id=uuid.uuid4(),
         group_id=group.id,
         code=code,
         name=code.replace("_", " ").title(),
         category="PROGRAMMING",
+        description=description,
     )
     db.add(skill)
     db.flush()
@@ -271,7 +278,9 @@ def seed(db_session: Session) -> dict:
     )
     db_session.add(group)
     db_session.flush()
-    skill_one = _skill(db_session, group, "OOP_DESIGN")
+    skill_one = _skill(
+        db_session, group, "OOP_DESIGN", description="Design object-oriented systems."
+    )
     skill_two = _skill(db_session, group, "SQL_DATABASE")
     skill_three = _skill(db_session, group, "TESTING")
     db_session.add_all(
@@ -429,6 +438,32 @@ def test_student_only_sees_classes_they_are_enrolled_in(
     )
     codes = {item["class_code"] for item in res.json()["classes"]}
     assert "B-205" not in codes
+
+
+def test_student_class_skills_expose_the_skill_description(
+    client: TestClient, seed: dict
+) -> None:
+    """AC-02: the syllabus block needs name, group and a short description."""
+    res = client.get(
+        "/api/skills/me/classes", headers=_headers(seed["student_one"], "student")
+    )
+    assert res.status_code == 200
+    alpha = next(c for c in res.json()["classes"] if c["class_code"] == "A-205")
+    by_code = {item["code"]: item for item in alpha["skills"]}
+    assert by_code["OOP_DESIGN"]["description"] == "Design object-oriented systems."
+
+
+def test_student_class_skills_description_is_null_when_skill_has_none(
+    client: TestClient, seed: dict
+) -> None:
+    """A skill created without a description must not break the payload."""
+    res = client.get(
+        "/api/skills/me/classes", headers=_headers(seed["student_one"], "student")
+    )
+    assert res.status_code == 200
+    alpha = next(c for c in res.json()["classes"] if c["class_code"] == "A-205")
+    by_code = {item["code"]: item for item in alpha["skills"]}
+    assert by_code["SQL_DATABASE"]["description"] is None
 
 
 def test_teacher_matrix_own_class_and_global_level(
