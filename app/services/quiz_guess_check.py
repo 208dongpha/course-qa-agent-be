@@ -6,20 +6,20 @@ of the item. Two independent checks run on the parsed generator output:
 * :func:`measure_option_balance` is deterministic. It compares the correct
   option's length with the mean of the distractors and flags the item when the
   correct option is visibly longer, which is the cheapest cue to exploit.
-* :func:`guess_correct_option` asks a separate model call that sees only the
-  stem and the options — never the answer key — to pick the option it believes
-  is correct. An item guessed too often is flagged for teacher review.
+* :func:`measure_guess_rate` asks a separate model call to review the whole
+  batch for answer-revealing tells. The prompt never contains the answer key, so
+  the model judges the wording instead of recalling the subject.
 
-Both are pure with respect to the database. The guess check takes the model as
-an argument so tests can supply a stub instead of calling Gemini.
+Both are pure with respect to the database. The review takes the model as an
+argument so tests can supply a stub instead of calling Gemini.
 """
 
 from __future__ import annotations
 
+import json
 import logging
 import re
 from collections.abc import Sequence
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -30,30 +30,33 @@ logger = logging.getLogger(__name__)
 LENGTH_CUE_RATIO = 1.25
 LENGTH_CUE_MIN_GAP = 8
 
-# Share of items the blind guesser may get right before the batch is considered
-# guessable. Four options give 25% by chance, so anything well above that means
-# the items carry a tell.
+# Share of items the reviewer may flag before the batch is considered guessable.
+# Four options give 25% by chance, so anything well above that means the items
+# carry a tell.
 DEFAULT_GUESS_RATE_THRESHOLD = 0.5
 
 GUESS_FLAG = "ANSWER_GUESSABLE"
 LENGTH_FLAG = "ANSWER_LENGTH_CUE"
 
-# Each guess is one model call; a batch of 90 items would otherwise run them
-# one after another inside a single request.
-DEFAULT_GUESS_WORKERS = 8
+# One review call covers the whole batch. Asking the model to answer each item
+# blind instead cost one call per item and measured the model's prior knowledge
+# of the subject rather than the item's wording, so every item was flagged.
+_LEAK_PROMPT = """You are a test-quality reviewer for a university exam. You are NOT answering the questions.
 
-_GUESS_PROMPT = """You are a student who has NOT studied this material.
-You see only a question and its options. Pick the option you would guess.
+For each numbered question below, decide whether a student who has NOT studied the material could pick the correct answer from the wording alone. Judge only the question and its options. Do not use outside knowledge of the subject.
 
-Answer with the option label alone (for example: B). No explanation.
+Look for these tells:
+- one option is noticeably longer, more detailed, or more technical than the others
+- one option is the only one that sounds like a textbook definition
+- the stem echoes the wording of one option
+- distractors are obviously wrong or absurd
+- grammatical agreement between stem and only one option
 
-Question: {question}
+Return ONLY a JSON object mapping each question number to an object with "leaks" (true/false) and "reason" (short phrase, empty string when false).
 
-Options:
-{options}
+QUESTIONS:
+{questions}
 """
-
-_LABEL_PATTERN = re.compile(r"\b([A-F])\b")
 
 
 @dataclass(frozen=True)
@@ -113,55 +116,50 @@ def measure_option_balance(item: dict[str, Any]) -> OptionBalance | None:
     )
 
 
-def _render_options(rows: Sequence[tuple[str, str, bool]]) -> str:
-    return "\n".join(f"{label}. {text}" for label, text, _ in rows)
+def _render_batch(items: Sequence[dict[str, Any]]) -> str:
+    """Render stems and options only; the answer key never reaches the prompt."""
+    blocks: list[str] = []
+    for position, item in enumerate(items):
+        options = "\n".join(
+            f"  {label}. {text}" for label, text, _ in _option_texts(item)
+        )
+        blocks.append(f"[{position}] {str(item.get('question', '')).strip()}\n{options}")
+    return "\n\n".join(blocks)
 
 
-def _parse_label(raw: Any) -> str | None:
+def _parse_leak_verdicts(raw: Any) -> dict[int, tuple[bool, str]]:
+    """Map question position to ``(leaks, reason)`` from the reviewer reply."""
     if isinstance(raw, list):
-        raw = "".join(str(part.get("text", "")) if isinstance(part, dict) else str(part) for part in raw)
-    text = str(raw or "").strip().upper()
-    if not text:
-        return None
-    match = _LABEL_PATTERN.search(text)
-    return match.group(1) if match else None
+        raw = "".join(
+            str(part.get("text", "")) if isinstance(part, dict) else str(part)
+            for part in raw
+        )
+    text = re.sub(r"^```(?:json)?\s*|\s*```$", "", str(raw or "").strip(), flags=re.IGNORECASE)
+    match = re.search(r"\{[\s\S]*\}", text)
+    if not match:
+        return {}
+    try:
+        payload = json.loads(match.group(0))
+    except (TypeError, ValueError):
+        return {}
+    if not isinstance(payload, dict):
+        return {}
 
-
-def guess_correct_option(
-    item: dict[str, Any],
-    model: Any,
-) -> str | None:
-    """Ask ``model`` to pick the correct option without seeing the answer key.
-
-    Returns the guessed label, or ``None`` when the model's reply names no
-    option. The prompt deliberately excludes ``is_correct`` and the explanation.
-    """
-    rows = _option_texts(item)
-    if len(rows) < 2:
-        return None
-    question = item.get("question")
-    if not isinstance(question, str) or not question.strip():
-        return None
-
-    prompt = _GUESS_PROMPT.format(
-        question=question.strip(),
-        options=_render_options(rows),
-    )
-    response = model.invoke(prompt)
-    raw = response.content if hasattr(response, "content") else response
-    return _parse_label(raw)
-
-
-def _correct_label(item: dict[str, Any]) -> str | None:
-    for label, _, is_correct in _option_texts(item):
-        if is_correct:
-            return label
-    return None
+    verdicts: dict[int, tuple[bool, str]] = {}
+    for key, value in payload.items():
+        digits = re.sub(r"\D", "", str(key))
+        if not digits or not isinstance(value, dict):
+            continue
+        verdicts[int(digits)] = (
+            bool(value.get("leaks")),
+            str(value.get("reason") or "").strip(),
+        )
+    return verdicts
 
 
 @dataclass
 class GuessReport:
-    """Outcome of the blind-guess pass over one generated batch."""
+    """Outcome of the answer-cue review over one generated batch."""
 
     checked: int = 0
     guessed: int = 0
@@ -190,59 +188,54 @@ def measure_guess_rate(
     model: Any,
     *,
     threshold: float = DEFAULT_GUESS_RATE_THRESHOLD,
-    max_workers: int = DEFAULT_GUESS_WORKERS,
 ) -> GuessReport:
-    """Guess every item blind and flag the ones the guesser got right.
+    """Review the batch for answer-revealing tells in one model call.
 
-    A model error on one item is recorded and skipped; it never fails the batch,
-    because the guess check is advisory and the teacher still reviews the draft.
-
-    The guesses are independent, so they run on a bounded pool. A batch of 90
-    items would otherwise hold the request open for 90 sequential model calls.
+    The reviewer sees the stems and options but never the answer key, so it
+    judges the wording instead of recalling the subject. An item is flagged only
+    when the reviewer names a concrete tell, which keeps a vague "looks easy"
+    verdict from drowning the teacher in noise. A model error is recorded and
+    skipped; it never fails the batch, because the check is advisory and the
+    teacher still reviews the draft.
     """
     report = GuessReport()
-    candidates: list[tuple[int, str]] = []
-    for index, item in enumerate(items):
-        if not _option_texts(item):
-            continue
-        correct = _correct_label(item)
-        if correct is None:
-            continue
-        candidates.append((index, correct))
-
-    if not candidates:
+    reviewable = [
+        (index, item)
+        for index, item in enumerate(items)
+        if len(_option_texts(item)) >= 2
+        and isinstance(item.get("question"), str)
+        and item["question"].strip()
+    ]
+    if not reviewable:
         return report
 
-    def _guess(entry: tuple[int, str]) -> tuple[int, str, str | None, str | None]:
-        index, correct = entry
-        try:
-            return index, correct, guess_correct_option(items[index], model), None
-        except Exception as exc:  # noqa: BLE001 - model boundary
-            return index, correct, None, f"item {index}: {type(exc).__name__}: {exc}"
+    try:
+        response = model.invoke(
+            _LEAK_PROMPT.format(
+                questions=_render_batch([item for _, item in reviewable])
+            )
+        )
+        raw = response.content if hasattr(response, "content") else response
+        verdicts = _parse_leak_verdicts(raw)
+    except Exception as exc:  # noqa: BLE001 - model boundary
+        report.errors.append(f"{type(exc).__name__}: {exc}")
+        return report
 
-    workers = max(1, min(max_workers, len(candidates)))
-    if workers == 1:
-        outcomes = [_guess(entry) for entry in candidates]
-    else:
-        with ThreadPoolExecutor(max_workers=workers) as executor:
-            outcomes = list(executor.map(_guess, candidates))
-
-    for index, correct, guess, error in sorted(outcomes, key=lambda row: row[0]):
-        if error is not None:
-            report.errors.append(error)
-            continue
+    for position, (index, _) in enumerate(reviewable):
         report.checked += 1
-        if guess is None:
+        verdict = verdicts.get(position)
+        if verdict is None:
             report.failed += 1
             continue
-        if guess == correct:
+        leaks, reason = verdict
+        if leaks and reason:
             report.guessed += 1
-            report.flagged.append(f"item {index}: guessed {guess} (correct {correct})")
+            report.flagged.append(f"item {index}: {reason}")
             report.flagged_indices.append(index)
 
     if report.checked and report.guess_rate >= threshold:
         logger.warning(
-            "Quiz batch is guessable: %s of %s items guessed blind (rate %.2f).",
+            "Quiz batch is guessable: %s of %s items carry an answer cue (rate %.2f).",
             report.guessed,
             report.checked,
             report.guess_rate,
