@@ -23,6 +23,13 @@ NOW = datetime(2026, 10, 26, 20, 15, 0, tzinfo=UTC)
 MODEL = "models/gemini-3.5-flash-lite"
 
 
+@pytest.fixture(autouse=True)
+def _pin_decision_model(monkeypatch):
+    """Keep key selection independent of the developer's local .env."""
+
+    monkeypatch.setattr(settings, "decision_model", "gemini-decision-1")
+
+
 @pytest.fixture()
 def db_session(monkeypatch):
     from app.core import database as dbmod
