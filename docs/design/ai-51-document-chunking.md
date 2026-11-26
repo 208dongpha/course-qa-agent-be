@@ -1,5 +1,7 @@
 # AI-51 — Document Chunking & Ingestion Pipeline
 
+> **Update ([AI-218](ai-218-structure-aware-chunking.md)):** This document describes the original ingestion and Markdown-heading chunking baseline. Structure-aware routing (`CHUNKING_STRATEGY=auto`), native PDF outline / text ToC detection, fence-aware code splitting, running-margin cleaning, and same-page small-chunk coalescing are documented in [AI-218 — Structure-aware document chunking](ai-218-structure-aware-chunking.md). The AI-51 chunking path remains available via `CHUNKING_STRATEGY=legacy` and is used for recognized syllabuses, slides, and spreadsheets.
+
 ## Scope and team decision
 
 This feature covers the core document processing capabilities of the application. It implements the necessary loaders, cleaners, and chunkers to ingest various document formats (PDF, DOCX, Excel) and prepare them for vectorization in the RAG pipeline.
