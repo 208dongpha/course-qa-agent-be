@@ -29,10 +29,15 @@ _RETRY_DELAY_PATTERNS = (
 )
 
 
+def _is_daily_quota(error: BaseException) -> bool:
+    """True when the provider says this key is done for the whole day."""
+    msg = str(error).lower()
+    return "per day limit exceeded" in msg or "requests per day" in msg
+
+
 def _always_retry(error: BaseException) -> bool:
     """Retry provider failures unless it's a hard per-day quota exhaustion."""
-    msg = str(error).lower()
-    return "per day limit exceeded" not in msg and "requests per day" not in msg
+    return not _is_daily_quota(error)
 
 
 def _retry_delay_seconds(error: BaseException) -> float | None:
@@ -112,11 +117,15 @@ class GeminiEmbedding(Embeddings):
         if key is not None:
             gemini_key_service.touch_key(self._db, key)
 
-    def _rotate_key(self, error: BaseException) -> None:
-        """Cool down the failed key and rebuild the client with the next one."""
+    def _rotate_key(self, error: BaseException) -> bool:
+        """Cool down the failed key and rebuild the client with the next one.
+
+        Returns True only when a different key was actually installed, so callers
+        can tell "moved on" from "no healthy key left".
+        """
 
         if self._explicit_key or self._db is None:
-            return
+            return False
         if self._current_key_id is not None:
             current = self._db.get(GeminiApiKey, self._current_key_id)
             if current is not None:
@@ -128,9 +137,10 @@ class GeminiEmbedding(Embeddings):
             exclude_ids=self._excluded_key_ids,
         )
         if next_key is None:
-            return
+            return False
         self._current_key_id = next_key.id
         self._build_client(gemini_key_service.decrypt_key(next_key))
+        return True
 
     @retry(
         retry=retry_if_exception(_always_retry),
@@ -142,16 +152,30 @@ class GeminiEmbedding(Embeddings):
             getattr(retry_state.outcome, "exception", lambda: None)() or "unknown error",
         ),
     )
-    def _embed_batch(self, texts: list[str]) -> list[list[float]]:
-        try:
-            vectors = self._embeddings.embed_documents(
-                texts, batch_size=DOCUMENT_BATCH_SIZE
-            )
-        except Exception as error:
-            self._rotate_key(error)
-            raise
+    def _embed_batch_attempt(self, texts: list[str]) -> list[list[float]]:
+        vectors = self._embeddings.embed_documents(
+            texts, batch_size=DOCUMENT_BATCH_SIZE
+        )
         self._touch()
         return vectors
+
+    def _embed_batch(self, texts: list[str]) -> list[list[float]]:
+        """Embed one batch, failing over to the next key when a key runs dry.
+
+        A per-day quota is terminal for that key but not for the upload: the key
+        pool may hold several accounts, so cool the key down and retry on the
+        next one. Only when every key is exhausted does the error surface.
+        """
+        while True:
+            try:
+                return self._embed_batch_attempt(texts)
+            except Exception as error:
+                if self._rotate_key(error) and _is_daily_quota(error):
+                    logger.warning(
+                        "Gemini embedding key exhausted for the day; failing over to the next key."
+                    )
+                    continue
+                raise
 
     def embed_documents(self, texts: list[str]) -> list[list[float]]:
         """Embed documents in rate-limited batches with retries (AC-04).

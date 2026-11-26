@@ -1,5 +1,6 @@
 """Tests for Gemini embedding wrapper."""
 
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -149,6 +150,91 @@ def test_embed_documents_retries_minute_quota_and_succeeds(mock_google_embedding
     assert result == [[0.5]]
     assert mock_instance.embed_documents.call_count == 2
     assert mock_sleep.call_args_list[0].args[0] >= 48
+
+
+@patch("time.sleep", return_value=None)
+@patch("app.services.embedding.gemini_embedding.GoogleGenerativeAIEmbeddings")
+def test_embed_documents_rotates_to_next_key_on_daily_quota(mock_google_embeddings, mock_sleep):
+    """A per-day quota on one key must fail over to the next key, not abort the upload."""
+    exhausted = Exception(
+        "Error embedding content (RESOURCE_EXHAUSTED): 429 RESOURCE_EXHAUSTED. "
+        "Quota exceeded for metric: generativelanguage.googleapis.com/embed_content_free_tier_requests, "
+        "limit: 1000, model: gemini-embedding-2, description: Embed content requests per day "
+        "limit exceeded on Free Tier."
+    )
+
+    calls = {"n": 0}
+
+    def embed(texts, batch_size):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise exhausted
+        return [[0.5]] * len(texts)
+
+    mock_google_embeddings.return_value.embed_documents.side_effect = embed
+
+    class FakeDb:
+        def get(self, *args, **kwargs):
+            return None
+
+        def commit(self):
+            pass
+
+    next_key = SimpleNamespace(id="k2", api_key="key-2")
+    resolved = SimpleNamespace(api_key="key-1", key_id="k1")
+
+    with (
+        patch(
+            "app.services.embedding.gemini_embedding.gemini_key_service.resolve_key",
+            return_value=resolved,
+        ),
+        patch(
+            "app.services.embedding.gemini_embedding.gemini_key_service.select_key",
+            return_value=next_key,
+        ),
+        patch(
+            "app.services.embedding.gemini_embedding.gemini_key_service.decrypt_key",
+            return_value="key-2",
+        ),
+    ):
+        embedder = GeminiEmbedding(db=FakeDb())
+        result = embedder.embed_documents(["lesson"])
+
+    assert result == [[0.5]]
+    assert calls["n"] == 2
+
+
+@patch("time.sleep", return_value=None)
+@patch("app.services.embedding.gemini_embedding.GoogleGenerativeAIEmbeddings")
+def test_embed_documents_raises_when_every_key_is_exhausted(mock_google_embeddings, mock_sleep):
+    """With no healthy key left, the per-day quota must surface instead of looping."""
+    exhausted = Exception(
+        "429 RESOURCE_EXHAUSTED: Embed content requests per day limit exceeded on Free Tier."
+    )
+    mock_google_embeddings.return_value.embed_documents.side_effect = exhausted
+
+    class FakeDb:
+        def get(self, *args, **kwargs):
+            return None
+
+        def commit(self):
+            pass
+
+    resolved = SimpleNamespace(api_key="key-1", key_id="k1")
+
+    with (
+        patch(
+            "app.services.embedding.gemini_embedding.gemini_key_service.resolve_key",
+            return_value=resolved,
+        ),
+        patch(
+            "app.services.embedding.gemini_embedding.gemini_key_service.select_key",
+            return_value=None,
+        ),
+    ):
+        embedder = GeminiEmbedding(db=FakeDb())
+        with pytest.raises(Exception, match="per day limit exceeded"):
+            embedder.embed_documents(["lesson"])
 
 
 @patch("time.sleep", return_value=None)
