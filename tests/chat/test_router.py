@@ -130,6 +130,58 @@ def test_chat_requires_authentication(client: TestClient, db_session: Session) -
     assert response.status_code == 401
 
 
+def test_chat_rejects_a_question_below_the_minimum(
+    client: TestClient,
+    student_headers: dict[str, str],
+    db_session: Session,
+) -> None:
+    """AC-03: calling the API directly with too few words returns 422."""
+    response = client.post(
+        "/api/chat",
+        headers=student_headers,
+        json={"message": "Why?", "class_id": str(db_session.info["class_a_id"])},
+    )
+
+    assert response.status_code == 422
+    body = response.json()
+    assert body["error"]["code"] == "VALIDATION_ERROR"
+    assert "too short" in body["error"]["message"]
+
+
+def test_chat_rejects_a_question_above_the_maximum(
+    client: TestClient,
+    student_headers: dict[str, str],
+    db_session: Session,
+) -> None:
+    """AC-03: calling the API directly with too many words returns 422."""
+    response = client.post(
+        "/api/chat",
+        headers=student_headers,
+        json={
+            "message": " ".join(["word"] * 201),
+            "class_id": str(db_session.info["class_a_id"]),
+        },
+    )
+
+    assert response.status_code == 422
+    body = response.json()
+    assert body["error"]["code"] == "VALIDATION_ERROR"
+    assert "too long" in body["error"]["message"]
+
+
+def test_chat_quota_reports_the_word_limits(
+    client: TestClient,
+    student_headers: dict[str, str],
+) -> None:
+    """AC-04: the composer reads the same bounds the API enforces."""
+    response = client.get("/api/chat/quota", headers=student_headers)
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["min_words"] == 3
+    assert body["max_words"] == 200
+
+
 def test_chat_rejects_class_outside_student_enrollment(
     client: TestClient,
     student_headers: dict[str, str],

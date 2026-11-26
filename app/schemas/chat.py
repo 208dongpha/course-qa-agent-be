@@ -8,6 +8,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from app.core.word_limit import MAX_WORDS, MIN_WORDS, validate_word_count
 from app.schemas.history import ChatCitation
 
 
@@ -24,16 +25,24 @@ class ChatRequest(BaseModel):
         cleaned = value.strip()
         if not cleaned:
             raise ValueError("Message must not be empty.")
-        return cleaned
+        # AI-141: bound the question by words so a one-word question and a
+        # pasted assignment are both refused here, before any model call.
+        return validate_word_count(cleaned)
 
 
 class ChatQuotaResponse(BaseModel):
-    """Daily allowance for the authenticated student (``limit=None`` = unlimited)."""
+    """Daily allowance for the authenticated student (``limit=None`` = unlimited).
+
+    Also carries the question word bounds (AI-141) so the composer can show the
+    same hint the API will enforce, without a second round trip.
+    """
 
     limit: int | None
     used: int
     remaining: int | None
     resets_at: datetime | None
+    min_words: int = MIN_WORDS
+    max_words: int = MAX_WORDS
 
 
 ConsentScopeKind = Literal["missing", "full"]

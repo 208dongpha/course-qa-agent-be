@@ -30,6 +30,8 @@ class Settings(BaseSettings):
         content_gap_digest_window_days: Window length for the weekly digest (AI-196).
         content_gap_digest_interval_seconds: How often the scheduled digest pass runs.
         content_gap_digest_scheduler_enabled: Whether the in-process digest loop runs.
+        question_min_words: Fewest words a student question may contain (AI-141).
+        question_max_words: Most words a student question may contain (AI-141).
         embedding_model: Model identifier for dense embeddings.
         embedding_device: Hardware accelerator device for embeddings ('cpu', 'cuda', or None for auto).
         llm_model: Model identifier for Google Gemini generative AI.
@@ -108,6 +110,16 @@ class Settings(BaseSettings):
     # The loop is on by default; set false to rely on the on-demand endpoint only.
     content_gap_digest_scheduler_enabled: bool = Field(
         default=True, validation_alias="CONTENT_GAP_DIGEST_SCHEDULER_ENABLED"
+    )
+    # AI-141: a one-word question cannot be answered usefully and a whole
+    # assignment pasted in cannot be answered at all, so the student question is
+    # bounded by words (not characters) on both ends. The composer reads the same
+    # two numbers from GET /api/chat/quota, so its hint and the 422 always agree.
+    question_min_words: int = Field(
+        default=3, ge=1, le=100, validation_alias="QUESTION_MIN_WORDS"
+    )
+    question_max_words: int = Field(
+        default=200, ge=10, le=2000, validation_alias="QUESTION_MAX_WORDS"
     )
 
     # Model configuration

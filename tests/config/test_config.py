@@ -12,6 +12,25 @@ def test_chat_context_defaults_to_twenty_exchanges():
     assert settings.chat_context_exchanges == 20
 
 
+def test_question_word_limits_default_to_three_and_two_hundred():
+    """AC-04: the documented defaults are the ones that ship."""
+    settings = Settings(_env_file=None)
+
+    assert settings.question_min_words == 3
+    assert settings.question_max_words == 200
+
+
+def test_question_word_limits_are_configurable_from_the_environment(monkeypatch):
+    """AC-04: both bounds change without a rebuild."""
+    monkeypatch.setenv("QUESTION_MIN_WORDS", "5")
+    monkeypatch.setenv("QUESTION_MAX_WORDS", "50")
+
+    settings = Settings(_env_file=None)
+
+    assert settings.question_min_words == 5
+    assert settings.question_max_words == 50
+
+
 def test_settings_loads_gemini_api_key_as_a_secret(monkeypatch):
     """Load a member's Gemini key as a masked secret value."""
     monkeypatch.setenv("GEMINI_API_KEY", "test-secret-key")
