@@ -49,6 +49,180 @@ def test_low_cosine_score_can_still_answer_when_reranked_evidence_is_sufficient(
     assert calls["top_k"] > 1
 
 
+def test_low_score_hit_pulls_bounded_adjacent_queue_continuation(monkeypatch) -> None:
+    """A low-score queue hit must expose its neighbouring chunks to strict evaluation."""
+    corrupted_section = (
+        "4: Right subtree<br>23<br> and left subtree<br>#3: Left subtree<br>"
+        "14 31<br> no right subtree<br>#2: Right subtree 7<br> no left subtree<br>"
+        "#1: Leaf Node 9<br><!-- End of picture text --> > Queues"
+    )
+
+    def chunk(
+        content: str,
+        *,
+        score: float,
+        chunk_index: int,
+        page: int,
+        section: str = corrupted_section,
+        document_id: str = "dsa-doc",
+    ) -> rag_service.ScoredChunk:
+        return rag_service.ScoredChunk(
+            content=content,
+            score=score,
+            metadata={
+                "document_id": document_id,
+                "file_name": "Dsa.pdf",
+                "page_number": page,
+                "section_path": section,
+                "chunk_index": chunk_index,
+            },
+        )
+
+    queue_184 = chunk(
+        "Queue prerequisite",
+        score=0.9,
+        chunk_index=184,
+        page=58,
+        section=f"{corrupted_section.rsplit(' > ', 1)[0]} > Sets > 5.3 Summary",
+    )
+    queue_185 = chunk("Queue steps 1-7", score=0.9, chunk_index=185, page=59)
+    queue_186 = chunk("Queue step 8", score=0.9, chunk_index=186, page=59)
+    queue_187 = chunk("Queue steps 9-10", score=0.9, chunk_index=187, page=60)
+    queue_188 = chunk(
+        "Queue follow-up",
+        score=0.9,
+        chunk_index=188,
+        page=60,
+        section=f"{corrupted_section} > 6.1 A standard queue",
+    )
+    fifo_chunks = [
+        chunk(
+            f"FIFO example {index}",
+            score=0.9,
+            chunk_index=100 + index,
+            page=40,
+            section="FIFO",
+            document_id="dsa-doc",
+        )
+        for index in range(5)
+    ]
+    candidates = [
+        queue_185,
+        *fifo_chunks,
+        queue_186,
+        queue_187,
+        queue_184,
+        queue_188,
+    ]
+    rerank_scores = {
+        queue_185.content: 0.0721395,
+        fifo_chunks[0].content: 0.071,
+        fifo_chunks[1].content: 0.070,
+        fifo_chunks[2].content: 0.069,
+        fifo_chunks[3].content: 0.068,
+        fifo_chunks[4].content: 0.067,
+        queue_186.content: 0.05,
+        queue_187.content: 0.04,
+        queue_184.content: 0.03,
+        queue_188.content: 0.02,
+    }
+
+    def rerank(_question, chunks, *, top_k=None):
+        return sorted(
+            (
+                rag_service.ScoredChunk(
+                    content=item.content,
+                    score=rerank_scores[item.content],
+                    metadata=item.metadata,
+                )
+                for item in chunks
+            ),
+            key=lambda item: item.score,
+            reverse=True,
+        )
+
+    monkeypatch.setattr(rag_service, "retrieve_class_chunks", lambda *a, **k: candidates)
+    monkeypatch.setattr(rag_service, "get_retrieval_threshold", lambda db: 0.8)
+    monkeypatch.setattr(rag_service, "get_unrelated_threshold", lambda db: 0.05)
+    monkeypatch.setattr(chat_retrieval_service, "rerank_chunks", rerank)
+
+    decision = chat_retrieval_service.retrieve_for_chat(
+        object(), question="Show the queue enqueue/dequeue example", class_id="class-a"
+    )
+
+    selected = {item.content for item in decision.chunks}
+    assert {"Queue steps 1-7", "Queue step 8", "Queue steps 9-10"} <= selected
+    assert "Queue prerequisite" not in selected
+    assert "Queue follow-up" not in selected
+    assert len(decision.chunks) == 8
+    assert decision.top_score == 0.0721395
+    assert decision.source == rag_service.SOURCE_INTERNET
+
+
+def test_low_score_continuation_preserves_plain_picture_text_and_lowercase_generic_section(monkeypatch) -> None:
+    section = "Picture Text > Stack <p>"
+
+    def chunk(content: str, *, index: int, section_path: str, document_id: str) -> rag_service.ScoredChunk:
+        return rag_service.ScoredChunk(
+            content=content,
+            score=0.9,
+            metadata={
+                "document_id": document_id,
+                "file_name": "Dsa.pdf",
+                "page_number": 7,
+                "section_path": section_path,
+                "chunk_index": index,
+            },
+        )
+
+    anchor = chunk("Picture section anchor", index=10, section_path=section, document_id="picture-doc")
+    continuation = chunk(
+        "Picture section continuation", index=11, section_path=section, document_id="picture-doc"
+    )
+    fillers = [
+        chunk(
+            f"Filler {index}",
+            index=100 + index,
+            section_path="FIFO",
+            document_id="fifo-doc",
+        )
+        for index in range(5)
+    ]
+    candidates = [anchor, *fillers, continuation]
+    scores = {
+        anchor.content: 0.07,
+        **{filler.content: 0.06 - index * 0.001 for index, filler in enumerate(fillers)},
+        continuation.content: 0.01,
+    }
+
+    def rerank(_question, chunks, *, top_k=None):
+        return sorted(
+            (
+                rag_service.ScoredChunk(
+                    content=item.content,
+                    score=scores[item.content],
+                    metadata=item.metadata,
+                )
+                for item in chunks
+            ),
+            key=lambda item: item.score,
+            reverse=True,
+        )
+
+    monkeypatch.setattr(rag_service, "retrieve_class_chunks", lambda *a, **k: candidates)
+    monkeypatch.setattr(rag_service, "get_retrieval_threshold", lambda db: 0.8)
+    monkeypatch.setattr(rag_service, "get_unrelated_threshold", lambda db: 0.01)
+    monkeypatch.setattr(chat_retrieval_service, "rerank_chunks", rerank)
+
+    decision = chat_retrieval_service.retrieve_for_chat(
+        object(), question="Show the picture text stack overview", class_id="class-a"
+    )
+
+    assert "Picture section anchor" in {item.content for item in decision.chunks}
+    assert "Picture section continuation" in {item.content for item in decision.chunks}
+    assert len(decision.chunks) == 7
+
+
 def test_retrieval_returns_no_source_when_no_live_class_chunks(monkeypatch) -> None:
     monkeypatch.setattr(rag_service, "retrieve_class_chunks", lambda *a, **k: [])
     monkeypatch.setattr(rag_service, "get_retrieval_threshold", lambda db: 0.8)
