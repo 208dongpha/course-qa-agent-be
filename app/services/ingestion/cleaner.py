@@ -105,6 +105,12 @@ _BOLD_PIPE_MARGIN_RE = re.compile(
 _BOLD_BULLET_MARGIN_RE = re.compile(
     r"^\*\*\d+(?:\.\d+)*\s+•\s+[^*]{1,100}\s+\d{1,4}\*\*$"
 )
+# Section running headers without a pipe separator, e.g. "**1.2  Bravo 2**".
+# The two-or-more spaces after the section number keep prose such as
+# "**Chapter 1 opens here**" from being treated as a page margin.
+_BOLD_SECTION_MARGIN_RE = re.compile(
+    r"^\*\*\d+(?:\.\d+)*\s{2,}[^*|]{1,120}\s+\d{1,4}\*\*$"
+)
 
 
 def _running_edge_key(line: str) -> str:
@@ -122,6 +128,8 @@ def _running_edge_template(line: str) -> str | None:
         return "<BOLD_PIPE_MARGIN>"
     if _BOLD_BULLET_MARGIN_RE.fullmatch(line):
         return "<BOLD_BULLET_MARGIN>"
+    if _BOLD_SECTION_MARGIN_RE.fullmatch(line):
+        return "<BOLD_SECTION_MARGIN>"
     return None
 
 
@@ -184,10 +192,14 @@ def _clean_page_edges(text: str) -> str:
         for line_index, (_, tmpl) in candidates.items():
             if tmpl is None:
                 continue
-            line_number = re.search(r"\d+", lines[line_index])
-            if page_match is not None and line_number is not None:
-                offset = int(line_number.group()) - int(page_match.group(1))
-                template_offsets.setdefault(tmpl, Counter())[offset] += 1
+            if page_match is not None:
+                # The first number in a section header is the section number
+                # ("1.2"), not the page. Test every number so the page token
+                # yields the same offset on every page.
+                page_number = int(page_match.group(1))
+                for token in re.findall(r"\d+", lines[line_index]):
+                    offset = int(token) - page_number
+                    template_offsets.setdefault(tmpl, Counter())[offset] += 1
 
     n_pages = len(page_indices)
     repeated = set()
