@@ -13,6 +13,7 @@ from sqlalchemy.orm import Session
 from app.config import settings
 from app.core.database import get_session_local, init_engine
 from app.core.deps import get_db
+from app.core.errors import RequestIDMiddleware, install_error_handlers
 from app.core.logging import configure_logging
 from app.core.seed import seed_database
 from app.routers import holidays
@@ -167,6 +168,10 @@ app.add_middleware(
     allow_headers=["*"],
     expose_headers=["*"],
 )
+
+# AI-183: correlation id on every request + one error envelope for every status.
+app.add_middleware(RequestIDMiddleware)
+install_error_handlers(app)
 
 # Per-Epic routers land here as sprints progress.
 app.include_router(auth_router)
