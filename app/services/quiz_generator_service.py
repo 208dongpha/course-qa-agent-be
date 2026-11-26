@@ -271,12 +271,16 @@ def _collect_cell_questions(
 
     def validate(
         candidates: list[tuple[GeneratedQuestion, list[str]]],
-        remaining: int,
+        limit: int,
         relax_type_quota: bool = False,
     ) -> None:
         if not candidates or len(cell_questions) >= needed:
             return
-        spec = ValidationSpec(total_questions=remaining)
+        cap = min(needed, len(cell_questions) + limit)
+        # No total_questions cap: validate_batch would count a candidate as accepted
+        # before the type quota below can hold it back, then reject the rest of the
+        # batch as COUNT_EXCEEDED and leave the cell empty. The loop stops at `cap`.
+        spec = ValidationSpec()
         existing = [item.payload for item in accepted] + [
             item.payload for item in cell_questions
         ]
@@ -285,9 +289,23 @@ def _collect_cell_questions(
             spec,
             existing=existing,
         )
+        held_back: list[tuple[object, list[str], object]] = []
         for outcome, (_, source_flags) in zip(result.results, candidates, strict=True):
+            if len(cell_questions) >= cap:
+                break
             if not outcome.accepted or outcome.question is None:
+                logger.info(
+                    "Cell (skill=%s, diff=%s) rejected candidate %d: %s",
+                    cell.skill_id,
+                    difficulty,
+                    outcome.index,
+                    "; ".join(
+                        f"{issue.code}: {issue.message}" for issue in outcome.issues
+                    )
+                    or "no issues reported",
+                )
                 continue
+            flags = list(dict.fromkeys([*source_flags, *outcome.flags]))
             if req.type_distribution and not relax_type_quota and req.auto_generate_missing:
                 qtype = str(getattr(outcome.question, "question_type", "") or "").upper()
                 target_quota = req.type_distribution.get(qtype, 0)
@@ -297,8 +315,16 @@ def _collect_cell_questions(
                     if str(getattr(q.payload, "question_type", "") or "").upper() == qtype
                 )
                 if curr_count >= target_quota:
+                    logger.info(
+                        "Cell (skill=%s, diff=%s) held back candidate %d: type %s already at quota %d",
+                        cell.skill_id,
+                        difficulty,
+                        outcome.index,
+                        qtype,
+                        target_quota,
+                    )
+                    held_back.append((outcome.question, flags, outcome.confidence))
                     continue
-            flags = list(dict.fromkeys([*source_flags, *outcome.flags]))
             cell_questions.append(
                 _ValidatedQuestion(
                     payload=outcome.question,
@@ -308,8 +334,20 @@ def _collect_cell_questions(
                     flags=flags,
                 )
             )
-            if len(cell_questions) >= needed:
+        # The type mix is a soft target. If the model only produced the type that is
+        # already at quota, fill the cell with those instead of failing it.
+        for question, flags, confidence in held_back:
+            if len(cell_questions) >= cap:
                 break
+            cell_questions.append(
+                _ValidatedQuestion(
+                    payload=question,
+                    skill_id=cell.skill_id,
+                    difficulty=difficulty,
+                    confidence=confidence,
+                    flags=flags,
+                )
+            )
 
     # 80/20 Rule: limit initial bank intake to bank_limit if specified
     bank_take = needed if bank_limit is None else min(needed, max(0, bank_limit))
@@ -333,13 +371,25 @@ def _collect_cell_questions(
         )
         needed_types = []
         if req.type_distribution:
-            for qtype, target in req.type_distribution.items():
-                curr = sum(
-                    1 for q in list(accepted) + list(cell_questions)
-                    if str(getattr(q.payload, "question_type", "") or "").upper() == qtype.upper()
+            pool = list(accepted) + list(cell_questions)
+            counts = {
+                qtype.upper(): sum(
+                    1
+                    for q in pool
+                    if str(getattr(q.payload, "question_type", "") or "").upper()
+                    == qtype.upper()
                 )
-                if curr < target:
-                    needed_types.append(qtype)
+                for qtype in req.type_distribution
+            }
+            needed_types = [
+                qtype
+                for qtype, target in req.type_distribution.items()
+                if counts.get(qtype.upper(), 0) < target
+            ]
+            # Every type is already at its quiz-wide target, but this cell still has
+            # empty slots. Ask for the requested types rather than nothing.
+            if not needed_types:
+                needed_types = list(req.type_distribution)
         if not needed_types and req.question_types:
             needed_types = list(req.question_types)
         if not needed_types:
@@ -368,6 +418,15 @@ def _collect_cell_questions(
             for bank_question in (generated or [])
             if _matches_cell(bank_question, class_id=class_id, cell=cell)
         ]
+        dropped = len(generated or []) - len(candidates)
+        if dropped:
+            logger.info(
+                "Cell (skill=%s, diff=%s) dropped %d generated rows that did not match the cell "
+                "(class/skill/difficulty mismatch).",
+                cell.skill_id,
+                difficulty,
+                dropped,
+            )
         validate(candidates, missing)
 
     if len(cell_questions) < needed:
