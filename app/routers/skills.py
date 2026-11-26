@@ -294,7 +294,13 @@ def admin_generate_rubric(payload: SkillRubricGenerateRequest) -> SkillRubricGen
 @admin_skills_router.post("", response_model=SkillRead, status_code=status.HTTP_201_CREATED)
 def admin_create_skill(payload: SkillCreate, db: Session = Depends(get_db)) -> SkillRead:
     """Manually create a sub-skill and its 5-level Dreyfus rubrics."""
-    code = normalize_skill_code(payload.code)
+    try:
+        code = normalize_skill_code(payload.code)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=str(exc),
+        ) from exc
     existing = db.scalar(select(Skill).where(Skill.code == code))
     if existing:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=f"Skill code '{code}' already exists.")

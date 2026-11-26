@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import uuid
 from typing import Annotated
 
@@ -24,6 +25,8 @@ from app.schemas.question_bank import (
 from app.services import course_service, question_bank_service, user_service
 
 router = APIRouter(prefix="/api/classes/{class_id}/question-bank", tags=["question-bank"])
+
+logger = logging.getLogger(__name__)
 
 
 def _require_class_teacher(db: Session, user: User, class_id: uuid.UUID) -> Class:
@@ -158,7 +161,11 @@ def generate_from_documents(
         )
         return [question_bank_service._to_read_dto(q) for q in created]
     except Exception as exc:
-        raise HTTPException(status_code=500, detail=f"Failed to generate questions: {exc}") from exc
+        logger.exception("Question generation failed for class %s", class_id)
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="Question generation failed. Please try again.",
+        ) from exc
 
 
 @router.post("/mine-misconceptions", response_model=list[BankQuestionRead])
@@ -179,7 +186,11 @@ def mine_misconceptions(
         )
         return [question_bank_service._to_read_dto(q) for q in created]
     except Exception as exc:
-        raise HTTPException(status_code=500, detail=f"Failed to mine misconceptions: {exc}") from exc
+        logger.exception("Misconception mining failed for class %s", class_id)
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="Misconception mining failed. Please try again.",
+        ) from exc
 
 
 @router.post("/bulk-status")

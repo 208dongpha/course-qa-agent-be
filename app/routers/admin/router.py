@@ -398,7 +398,8 @@ async def upload_import(
 ):
     if not file.filename or not file.filename.lower().endswith(".xlsx"):
         raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST, detail="Only .xlsx files are accepted."
+            status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
+            detail="Only .xlsx files are accepted.",
         )
     data = await file.read()
     try:

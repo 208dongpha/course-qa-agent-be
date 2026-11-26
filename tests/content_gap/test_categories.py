@@ -8,6 +8,7 @@ Covers:
 """
 
 import uuid
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -206,3 +207,46 @@ def test_update_and_delete_category(db):
         assert success is True
         assert db.get(ClassCategory, cat.id) is None
         mock_qdrant.delete.assert_called()
+
+
+def _fake_prompt_manager() -> MagicMock:
+    manager = MagicMock()
+    manager.get_prompt.return_value = {
+        "system-prompt": "system",
+        "user-prompt": "{class_name} | {class_description} | {materials_summary}",
+    }
+    return manager
+
+
+def test_generate_categories_raises_dedicated_error_when_ai_returns_no_json(db):
+    """An unparseable AI answer is an upstream failure, not a 400 input error."""
+    test_class = db.query(Class).first()
+    llm = MagicMock()
+    llm.invoke.return_value = SimpleNamespace(content="Sorry, I cannot help with that.")
+
+    with (
+        patch(
+            "app.services.category_service.get_prompt_manager",
+            return_value=_fake_prompt_manager(),
+        ),
+        patch("app.services.category_service.get_llm_model", return_value=llm),
+        pytest.raises(category_service.CategoryGenerationError),
+    ):
+        category_service.generate_categories_from_materials(db, test_class.id)
+
+
+def test_generate_categories_raises_dedicated_error_when_ai_json_is_invalid(db):
+    """Malformed JSON from the AI must not be reported as a client error."""
+    test_class = db.query(Class).first()
+    llm = MagicMock()
+    llm.invoke.return_value = SimpleNamespace(content='{"categories": [}')
+
+    with (
+        patch(
+            "app.services.category_service.get_prompt_manager",
+            return_value=_fake_prompt_manager(),
+        ),
+        patch("app.services.category_service.get_llm_model", return_value=llm),
+        pytest.raises(category_service.CategoryGenerationError),
+    ):
+        category_service.generate_categories_from_materials(db, test_class.id)
