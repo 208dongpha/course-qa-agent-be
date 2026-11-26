@@ -33,6 +33,7 @@ from app.services import (
     document_answer_service,
     document_service,
     history_service,
+    language_service,
     quick_response_service,
     rag_service,
     strict_sources_service,
@@ -43,9 +44,7 @@ from app.services import (
 from app.services.chat_context_service import ConversationExchange
 from app.services.chat_service import (
     _HOMEWORK_PATTERNS,
-    GENERATION_ERROR_MESSAGE,
     SUGGESTION_PREFETCH_GRACE_SECONDS,
-    TIMEOUT_ERROR_MESSAGE,
     _format_syllabus_roadmap,
     _is_syllabus_relevant_question,
     _tag_pedagogy,
@@ -332,7 +331,7 @@ async def stream_chat(
             return
 
         if not document_service.class_has_uploaded_documents(db, class_id):
-            text = NO_CLASS_DOCUMENTS_MESSAGE
+            text = language_service.localized_fixed_message("no_class_documents", message)
             yield _sse("token", {"text": text})
             trace.append("Class materials: none uploaded")
             trace.append(f"pedagogy:{_tag_pedagogy(message)}")
@@ -487,11 +486,18 @@ async def stream_chat(
                 )
             except strict_sources_service.StrictSourcesModelError:
                 logger.warning("Strict-source model call failed; failing closed.", exc_info=True)
-                yield _sse("error", {"message": STRICT_MODEL_UNAVAILABLE_MESSAGE})
+                yield _sse(
+                    "error",
+                    {
+                        "message": language_service.localized_fixed_message(
+                            "model_unavailable", message
+                        )
+                    },
+                )
                 return
             except strict_sources_service.StrictSourcesError:
                 logger.warning("Strict-source validation failed; failing closed.", exc_info=True)
-                yield _sse("error", {"message": STRICT_GENERATION_ERROR_MESSAGE})
+                yield _sse("error", {"message": language_service.localized_fixed_message("strict_generation_error", message)})
                 return
 
             conflict_warning = _conflict_warning(result)
@@ -539,7 +545,7 @@ async def stream_chat(
             if result.status == "full":
                 answer = composed_answer or (result.answer or "").strip()
                 if not answer:
-                    yield _sse("error", {"message": STRICT_GENERATION_ERROR_MESSAGE})
+                    yield _sse("error", {"message": language_service.localized_fixed_message("strict_generation_error", message)})
                     return
                 citations = _source_citations(chunks, result.source_ids_used)
                 kind = "full"
@@ -547,7 +553,7 @@ async def stream_chat(
             elif result.status == "partial":
                 answer = composed_answer or (result.answer or "").strip()
                 if not answer:
-                    yield _sse("error", {"message": STRICT_GENERATION_ERROR_MESSAGE})
+                    yield _sse("error", {"message": language_service.localized_fixed_message("strict_generation_error", message)})
                     return
                 if conflict_warning:
                     answer = f"{answer}\n\n{conflict_warning}"
@@ -558,7 +564,7 @@ async def stream_chat(
                 kind = "partial"
                 source = rag_service.SOURCE_CURRICULUM
             else:
-                answer = NO_COURSE_EVIDENCE_MESSAGE
+                answer = language_service.localized_fixed_message("strict_no_course_evidence", message)
                 if conflict_warning:
                     answer = f"{answer}\n\n{conflict_warning}"
                 citations = _source_citations(chunks, conflict_ids)
@@ -682,10 +688,10 @@ async def stream_chat(
             )
     except TimeoutError:
         logger.warning("Strict chat turn timed out for class %s.", class_id)
-        yield _sse("error", {"message": TIMEOUT_ERROR_MESSAGE})
+        yield _sse("error", {"message": language_service.localized_fixed_message("timeout_error", message)})
     except Exception:
         logger.exception("Strict chat turn failed for class %s.", class_id)
-        yield _sse("error", {"message": GENERATION_ERROR_MESSAGE})
+        yield _sse("error", {"message": language_service.localized_fixed_message("generation_error", message)})
 
 
 async def decide_consent(
@@ -929,10 +935,26 @@ async def stream_web_consent(
     except TimeoutError:
         logger.warning("Web consent stream timed out for session %s.", offer.session_id)
         release_once()
-        yield _sse("error", {"message": WEB_CONSENT_TIMEOUT_MESSAGE})
+        yield _sse(
+            "error",
+            {
+                "message": language_service.localized_fixed_message(
+                    "web_consent_timeout",
+                    getattr(offer, "query_text", None) or getattr(offer, "question", ""),
+                )
+            },
+        )
     except strict_web_service.WebEvidenceError:
         release_once()
-        yield _sse("error", {"message": WEB_CONSENT_ERROR_MESSAGE})
+        yield _sse(
+            "error",
+            {
+                "message": language_service.localized_fixed_message(
+                    "web_consent_error",
+                    getattr(offer, "query_text", None) or getattr(offer, "question", ""),
+                )
+            },
+        )
     except Exception as exc:  # noqa: BLE001 - stream failures must fail closed
         logger.warning(
             "Strict web diagnostic: web answer stream failed (%s); "
@@ -940,7 +962,15 @@ async def stream_web_consent(
             type(exc).__name__,
         )
         release_once()
-        yield _sse("error", {"message": WEB_CONSENT_ERROR_MESSAGE})
+        yield _sse(
+            "error",
+            {
+                "message": language_service.localized_fixed_message(
+                    "web_consent_error",
+                    getattr(offer, "query_text", None) or getattr(offer, "question", ""),
+                )
+            },
+        )
     finally:
         if not completed:
             release_once()

@@ -64,6 +64,109 @@ def is_vietnamese(text: str) -> bool:
     return detect_query_language(text) == "vi"
 
 
+FIXED_MESSAGES: dict[str, dict[str, str]] = {
+    "out_of_scope_tech": {
+        "en": (
+            "This question appears to be outside the scope of this class "
+            "(related to other technology). Please ask a question related to {class_name}."
+        ),
+        "vi": (
+            "Câu hỏi này có vẻ nằm ngoài phạm vi của lớp học này "
+            "(liên quan đến một công nghệ khác). Vui lòng đặt câu hỏi liên quan đến {class_name}."
+        ),
+    },
+    "out_of_scope_general": {
+        "en": (
+            "This question appears to be outside the scope of this class. "
+            "Please ask a question related to the course subject."
+        ),
+        "vi": (
+            "Câu hỏi này có vẻ nằm ngoài phạm vi của lớp học này. "
+            "Vui lòng đặt câu hỏi liên quan đến môn học."
+        ),
+    },
+    "no_course_evidence": {
+        "en": (
+            "I could not find enough supporting information in this class's "
+            "indexed documents. Please rephrase your question or ask your trainer "
+            "to add the material."
+        ),
+        "vi": (
+            "Tôi không tìm thấy đủ thông tin hỗ trợ trong tài liệu đã được lập chỉ mục "
+            "của lớp này. Vui lòng diễn đạt lại câu hỏi hoặc đề nghị giảng viên bổ sung tài liệu."
+        ),
+    },
+    "strict_no_course_evidence": {
+        "en": (
+            "I could not find enough evidence in this class's materials to answer "
+            "that. You can accept a web search for the full question if you want me "
+            "to look outside the course materials."
+        ),
+        "vi": (
+            "Tôi không tìm thấy đủ bằng chứng trong tài liệu của lớp này để trả lời "
+            "câu hỏi đó. Bạn có thể đồng ý tìm kiếm trên web cho toàn bộ câu hỏi nếu "
+            "muốn tôi tìm ngoài tài liệu khóa học."
+        ),
+    },
+    "no_source": {
+        "en": (
+            "I could not find this question in your class materials, and the Internet "
+            "search agent did not return a usable source. Please rephrase the question "
+            "or ask your trainer to add the missing material."
+        ),
+        "vi": (
+            "Tôi không tìm thấy câu hỏi này trong tài liệu của lớp, và tìm kiếm Internet "
+            "không trả về nguồn phù hợp. Vui lòng diễn đạt lại câu hỏi hoặc đề nghị "
+            "giảng viên bổ sung tài liệu còn thiếu."
+        ),
+    },
+    "no_class_documents": {
+        "en": "The instructor has not uploaded any materials for this course yet.",
+        "vi": "Giáo viên chưa tải tài liệu nào cho khóa học này.",
+    },
+    "generation_error": {
+        "en": "The answer could not be generated. Please try again.",
+        "vi": "Không thể tạo câu trả lời. Vui lòng thử lại.",
+    },
+    "timeout_error": {
+        "en": "The answer timed out. Please try again.",
+        "vi": "Câu trả lời đã hết thời gian chờ. Vui lòng thử lại.",
+    },
+    "strict_generation_error": {
+        "en": "The course-material answer could not be validated. Please try again.",
+        "vi": "Câu trả lời từ tài liệu khóa học không thể được xác thực. Vui lòng thử lại.",
+    },
+    "model_unavailable": {
+        "en": "The AI model is temporarily unavailable. Please try again in a moment.",
+        "vi": "Mô hình AI tạm thời không khả dụng. Vui lòng thử lại sau ít phút.",
+    },
+    "web_consent_error": {
+        "en": "The web answer could not be completed. Please try again.",
+        "vi": "Không thể hoàn tất câu trả lời từ web. Vui lòng thử lại.",
+    },
+    "web_consent_timeout": {
+        "en": "The web answer timed out. Please try again.",
+        "vi": "Câu trả lời từ web đã hết thời gian chờ. Vui lòng thử lại.",
+    },
+}
+
+
+def localized_fixed_message(key: str, query: str, **values: str) -> str:
+    """Render one fixed user-facing message in the query's language."""
+    language = detect_query_language(query)
+    template = FIXED_MESSAGES[key].get(language) or FIXED_MESSAGES[key]["en"]
+    return template.format(**values)
+
+
+def is_fixed_fallback_answer(text: str, *keys: str) -> bool:
+    """True when text is one of the localized fixed fallback answers."""
+    return any(
+        text == message
+        for key in keys
+        for message in FIXED_MESSAGES[key].values()
+    )
+
+
 def enforce_language(
     messages: list[SystemMessage | HumanMessage],
     query_lang: str,
