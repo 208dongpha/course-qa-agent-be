@@ -127,7 +127,9 @@ def test_failure_reason_explains_embedding_rate_limit():
 
 
 def test_failure_reason_explains_daily_embedding_quota():
-    error = RuntimeError("429 RESOURCE_EXHAUSTED: quota limit exceeded per day for model")
+    error = RuntimeError(
+        "429 RESOURCE_EXHAUSTED: {'quotaId': 'EmbedContentRequestsPerDayPerProjectPerModel-FreeTier'}"
+    )
 
     assert ingestion_service._failure_reason(error) == (
         "Gemini embedding quota is exhausted for today. Retry tomorrow."

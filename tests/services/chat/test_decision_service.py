@@ -262,12 +262,12 @@ def test_key_rotation_retries_next_pool_key(monkeypatch):
     monkeypatch.setattr(
         decision_service,
         "_record_failure",
-        lambda provider, db, record, error: failed.append(record),
+        lambda provider, db, record, error, **kwargs: failed.append(record),
     )
     monkeypatch.setattr(
         decision_service,
         "_record_success",
-        lambda provider, db, record: succeeded.append(record),
+        lambda provider, db, record, **kwargs: succeeded.append(record),
     )
 
     decision = asyncio.run(_class_decision(db=object()))

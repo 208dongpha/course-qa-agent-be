@@ -220,7 +220,7 @@ def test_gateway_enforces_output_limit_and_rechecks_fallback(monkeypatch):
             else gemini_key_service.ResolvedGeminiKey(api_key="fake", key_id=None, key_name="test")
         ),
     )
-    monkeypatch.setattr(gateway, "_record_success", lambda *args: None)
+    monkeypatch.setattr(gateway, "_record_success", lambda *args, **kwargs: None)
     monkeypatch.setattr(gateway, "_auto_switch_enabled", lambda *args: False)
     monkeypatch.setattr(budget.settings, "chat_token_safety_margin", 1)
 
@@ -380,7 +380,9 @@ def test_counting_rotates_failed_key_without_resetting_allowance(monkeypatch, st
         ),
     )
     monkeypatch.setattr(
-        gemini_key_service, "mark_key_failure", lambda db, key, exc: failed.append(key.id)
+        gemini_key_service,
+        "mark_key_failure",
+        lambda db, key, exc, **kwargs: failed.append(key.id),
     )
     monkeypatch.setattr(gemini_key_service, "get_auto_switch", lambda db: True)
     monkeypatch.setitem(budget._model_limits, "test", (10000, 1000))
