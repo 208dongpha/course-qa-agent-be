@@ -86,8 +86,22 @@ def test_class_has_uploaded_documents_counts_pending_and_failed_rows():
     assert document_service.class_has_uploaded_documents(db, uuid.uuid4()) is False
 
 
-def test_empty_class_returns_exact_message_before_llm_retrieval_or_consent(monkeypatch):
-    exact = "Giáo viên chưa tải tài liệu nào cho khóa học này."
+@pytest.mark.parametrize(
+    ("message", "exact"),
+    [
+        (
+            "What does photosynthesis do?",
+            "The instructor has not uploaded any materials for this course yet.",
+        ),
+        (
+            "Quang hợp làm gì?",
+            "Giáo viên chưa tải tài liệu nào cho khóa học này.",
+        ),
+    ],
+)
+def test_empty_class_returns_exact_message_before_llm_retrieval_or_consent(
+    monkeypatch, message, exact
+):
     session_id = uuid.uuid4()
     user_id = uuid.uuid4()
     assistant_id = uuid.uuid4()
@@ -134,7 +148,7 @@ def test_empty_class_returns_exact_message_before_llm_retrieval_or_consent(monke
             _collect(
                 strict_chat_service.stream_chat(
                     db=object(),
-                    message="What does photosynthesis do?",
+                    message=message,
                     class_id=uuid.uuid4(),
                     user_id=user_id,
                     session_id=session_id,
@@ -486,7 +500,30 @@ def test_partial_conflict_is_warned_with_both_sides_and_citations(monkeypatch) -
     assert events[-1][1]["consent_offer_id"] is None
 
 
-def test_none_asks_for_the_full_question_scope_and_never_searches(monkeypatch) -> None:
+@pytest.mark.parametrize(
+    ("message", "expected"),
+    [
+        (
+            "What does photosynthesis do and who discovered it?",
+            (
+                "I could not find enough evidence in this class's materials to answer "
+                "that. You can accept a web search for the full question if you want me "
+                "to look outside the course materials."
+            ),
+        ),
+        (
+            "Quang hợp làm gì và ai phát hiện ra nó?",
+            (
+                "Tôi không tìm thấy đủ bằng chứng trong tài liệu của lớp này để trả lời "
+                "câu hỏi đó. Bạn có thể đồng ý tìm kiếm trên web cho toàn bộ câu hỏi nếu "
+                "muốn tôi tìm ngoài tài liệu khóa học."
+            ),
+        ),
+    ],
+)
+def test_none_asks_for_the_full_question_scope_and_never_searches(
+    monkeypatch, message, expected
+) -> None:
     offer = _fake_offer(scope_kind="full")
     user_id, session_id = _patch_common(
         monkeypatch, result=_result("none"), offer=offer, chunks=()
@@ -502,7 +539,7 @@ def test_none_asks_for_the_full_question_scope_and_never_searches(monkeypatch) -
             _collect(
                 strict_chat_service.stream_chat(
                     db=object(),
-                    message="What does photosynthesis do and who discovered it?",
+                    message=message,
                     class_id=uuid.uuid4(),
                     user_id=user_id,
                     session_id=session_id,
@@ -514,7 +551,7 @@ def test_none_asks_for_the_full_question_scope_and_never_searches(monkeypatch) -
     assert events[-1][1]["consent_offer_id"] == str(offer.id)
     assert not any(event == "citation" for event, _ in events)
     combined = "".join(data["text"] for event, data in events if event == "token")
-    assert combined == strict_chat_service.NO_COURSE_EVIDENCE_MESSAGE
+    assert combined == expected
     assert "Giáo viên chưa tải tài liệu nào cho khóa học này." not in combined
     assert events[-1][1]["strict_status"] == "none"
 

@@ -18,13 +18,91 @@ from app.services.reranker_service import (
     count_clusters,
     rerank_chunks,
 )
+from app.services.section_path import section_path_from_metadata
 
 logger = logging.getLogger(__name__)
 SOURCE_NONE = "none"
+MAX_LOW_SCORE_CONTINUATION_PER_HIT = 2
+MAX_LOW_SCORE_CONTINUATION_TOTAL = 4
+MAX_LOW_SCORE_CHUNK_DISTANCE = 2
 NO_DOCUMENT_EVIDENCE_MESSAGE = (
     "I could not find enough supporting information in this class's indexed "
     "documents. Please rephrase your question or ask your trainer to add the material."
 )
+
+
+def _chunk_index(metadata: dict[str, Any] | None) -> int | None:
+    if not metadata:
+        return None
+    try:
+        return int(metadata.get("chunk_index"))
+    except (TypeError, ValueError):
+        return None
+
+
+def _add_low_score_continuation(
+    selected: list[ScoredChunk],
+    ranked: list[ScoredChunk],
+    *,
+    threshold_high: float,
+) -> list[ScoredChunk]:
+    """Add a bounded adjacent chunk window for low-score selected hits.
+
+    A relevant section can be split across chunks that the reranker scores below
+    the global high threshold. Keep the thresholds and source routing unchanged,
+    but let the strict-source evaluator see the neighbouring chunks of the same
+    document/section (nearest first, capped) instead of only a fragment.
+    """
+
+    included = {chunk.content for chunk in selected}
+    extras: list[ScoredChunk] = []
+    for top_chunk in selected:
+        if top_chunk.score is not None and top_chunk.score >= threshold_high:
+            continue
+        meta = top_chunk.metadata or {}
+        document_id = meta.get("document_id")
+        section = section_path_from_metadata(meta)
+        anchor_index = _chunk_index(meta)
+        if not document_id or not section or anchor_index is None:
+            continue
+
+        neighbours: list[tuple[int, int, int, ScoredChunk]] = []
+        for candidate in ranked:
+            if candidate.content in included:
+                continue
+            candidate_meta = candidate.metadata or {}
+            if candidate_meta.get("document_id") != document_id:
+                continue
+            if section_path_from_metadata(candidate_meta) != section:
+                continue
+            candidate_index = _chunk_index(candidate_meta)
+            if candidate_index is None:
+                continue
+            distance = abs(candidate_index - anchor_index)
+            if distance > MAX_LOW_SCORE_CHUNK_DISTANCE:
+                continue
+            # On a tie prefer the continuation after the anchor (steps 1..7 -> 8..10).
+            neighbours.append(
+                (distance, 0 if candidate_index > anchor_index else 1, candidate_index, candidate)
+            )
+
+        neighbours.sort(key=lambda item: item[:3])
+        added = 0
+        for _distance, _direction, _index, candidate in neighbours:
+            if candidate.content in included:
+                continue
+            extras.append(candidate)
+            included.add(candidate.content)
+            added += 1
+            if (
+                added >= MAX_LOW_SCORE_CONTINUATION_PER_HIT
+                or len(extras) >= MAX_LOW_SCORE_CONTINUATION_TOTAL
+            ):
+                break
+        if len(extras) >= MAX_LOW_SCORE_CONTINUATION_TOTAL:
+            break
+
+    return selected + extras
 
 
 def retrieve_for_chat(
@@ -137,18 +215,24 @@ def retrieve_for_chat(
         included_contents = {c.content for c in selected_chunks}
         for top_c in list(selected_chunks):
             if top_c.score is not None and top_c.score >= threshold_high:
-                top_sec = (top_c.metadata or {}).get("section_path")
+                top_sec = section_path_from_metadata(top_c.metadata)
                 top_doc = (top_c.metadata or {}).get("document_id")
                 if top_sec and top_doc:
                     for sibling in ranked_candidates[RERANK_TOP_K:]:
                         sib_meta = sibling.metadata or {}
                         if (
                             sib_meta.get("document_id") == top_doc
-                            and sib_meta.get("section_path") == top_sec
+                            and section_path_from_metadata(sib_meta) == top_sec
                             and sibling.content not in included_contents
                         ):
                             selected_chunks.append(sibling)
                             included_contents.add(sibling.content)
+
+        selected_chunks = _add_low_score_continuation(
+            selected_chunks,
+            ranked_candidates,
+            threshold_high=threshold_high,
+        )
 
         # Sort chunks in natural document reading order for coherent LLM context
         chunks = sorted(

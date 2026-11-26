@@ -1,4 +1,9 @@
-"""PostgreSQL integration fixtures for behavior that SQLite cannot exercise."""
+"""Shared test fixtures.
+
+PostgreSQL integration fixtures for behavior that SQLite cannot exercise, plus
+the deterministic bootstrap-admin fixture that keeps tests independent of a
+developer's personal ``.env`` overrides.
+"""
 
 import os
 import uuid
@@ -7,6 +12,11 @@ import pytest
 from sqlalchemy import create_engine
 from sqlalchemy.engine import make_url
 from sqlalchemy.schema import CreateSchema, DropSchema
+
+from app.config import settings
+from app.core.seed import INITIAL_USERS
+
+_SEEDED_ADMIN = next(user for user in INITIAL_USERS if user["role"] == "ADMIN")
 
 
 @pytest.fixture()
@@ -32,3 +42,11 @@ def postgres_engine():
                 conn.execute(DropSchema(schema, cascade=True))
     finally:
         admin.dispose()
+
+
+@pytest.fixture(autouse=True)
+def deterministic_bootstrap_admin(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep test logins independent of personal bootstrap-admin overrides."""
+
+    monkeypatch.setattr(settings, "bootstrap_admin_email", _SEEDED_ADMIN["email"])
+    monkeypatch.setattr(settings, "bootstrap_admin_password", _SEEDED_ADMIN["password"])

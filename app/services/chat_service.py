@@ -815,14 +815,15 @@ async def stream_chat(
                         rewrite_task is not None,
                     )
                     if scope_decision.is_related_tech:
-                        text = (
-                            f"This question appears to be outside the scope of this class "
-                            f"(related to other technology). Please ask a question related to {class_name}."
+                        text = language_service.localized_fixed_message(
+                            "out_of_scope_tech",
+                            message,
+                            class_name=class_name,
                         )
                     else:
-                        text = (
-                            "This question appears to be outside the scope of this class. "
-                            "Please ask a question related to the course subject."
+                        text = language_service.localized_fixed_message(
+                            "out_of_scope_general",
+                            message,
                         )
                     answer_parts.append(text)
                     yield _sse("token", {"text": text})
@@ -1107,7 +1108,9 @@ async def stream_chat(
                             )
                         )
                     else:
-                        fallback_text = chat_retrieval_service.NO_DOCUMENT_EVIDENCE_MESSAGE
+                        fallback_text = language_service.localized_fixed_message(
+                            "no_course_evidence", message
+                        )
 
             elif action == "code_help":
                 reading_message = "Analyzing student code"
@@ -1187,7 +1190,9 @@ async def stream_chat(
                     if c.score is not None and c.score >= (decision.unrelated_threshold or 0.35)
                 ]
                 if not web_results and not slide_chunks:
-                    fallback_text = rag_service.NO_SOURCE_MESSAGE
+                    fallback_text = language_service.localized_fixed_message(
+                        "no_source", message
+                    )
                 else:
                     slide_context = (
                         _course_context(slide_chunks)
@@ -1295,7 +1300,9 @@ async def stream_chat(
                                 + "\n\nSOCRATIC TUTORING RULE: Guide the student with hints and pseudocode."
                             )
                     else:
-                        fallback_text = rag_service.NO_SOURCE_MESSAGE
+                        fallback_text = language_service.localized_fixed_message(
+                            "no_source", message
+                        )
                 else:
                     preview_web_citations = rag_service.internet_citations(web_results)
                     reading_message = f"Reviewing {len(web_results)} web sources"
@@ -1328,7 +1335,9 @@ async def stream_chat(
                         )
 
             else:  # safe_fallback
-                fallback_text = chat_retrieval_service.NO_DOCUMENT_EVIDENCE_MESSAGE
+                fallback_text = language_service.localized_fixed_message(
+                    "no_course_evidence", message
+                )
 
             # Phase 2: Unified Execution (Generation & Follow-up Suggestions)
             if fallback_text is not None:
@@ -1449,10 +1458,10 @@ async def stream_chat(
             if (
                 slide_chunks
                 and full_answer
-                and full_answer
-                not in (
-                    chat_retrieval_service.NO_DOCUMENT_EVIDENCE_MESSAGE,
-                    rag_service.NO_SOURCE_MESSAGE,
+                and not language_service.is_fixed_fallback_answer(
+                    full_answer,
+                    "no_course_evidence",
+                    "no_source",
                 )
             ):
                 page_citations = rag_service.cited_page_citations(
@@ -1521,10 +1530,10 @@ async def stream_chat(
             if (
                 not followup_questions
                 and full_answer
-                and full_answer
-                not in (
-                    chat_retrieval_service.NO_DOCUMENT_EVIDENCE_MESSAGE,
-                    rag_service.NO_SOURCE_MESSAGE,
+                and not language_service.is_fixed_fallback_answer(
+                    full_answer,
+                    "no_course_evidence",
+                    "no_source",
                 )
             ):
                 followup_questions = suggestion_service.build_fallback_followups(
@@ -1634,7 +1643,7 @@ async def stream_chat(
         )
         yield _sse(
             "error",
-            {"message": TIMEOUT_ERROR_MESSAGE},
+            {"message": language_service.localized_fixed_message("timeout_error", message)},
         )
 
     except Exception:
@@ -1644,5 +1653,5 @@ async def stream_chat(
         )
         yield _sse(
             "error",
-            {"message": GENERATION_ERROR_MESSAGE},
+            {"message": language_service.localized_fixed_message("generation_error", message)},
         )
