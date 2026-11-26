@@ -13,6 +13,7 @@ from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, field_validator
 from sqlalchemy.orm import Session
 
+from app.core import word_limit
 from app.core.deps import get_current_user, get_db
 from app.models.course import Class, ClassTrainer, Enrollment
 from app.models.document import Document
@@ -260,11 +261,14 @@ def get_chat_quota(
     """Return today's remaining questions without spending one."""
 
     status = quota_service.get_status(db, current_user)
+    minimum, maximum = word_limit.word_limits()
     return ChatQuotaResponse(
         limit=status.limit,
         used=status.used,
         remaining=status.remaining,
         resets_at=status.resets_at,
+        min_words=minimum,
+        max_words=maximum,
     )
 
 
