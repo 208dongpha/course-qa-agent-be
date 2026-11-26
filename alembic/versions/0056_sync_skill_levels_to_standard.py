@@ -74,11 +74,11 @@ def upgrade() -> None:
         """)
         op.execute("""
             ALTER TABLE quiz_question ADD CONSTRAINT ck_quiz_question_difficulty
-            CHECK (difficulty IN ('NO_EXPERIENCE', 'BASIC', 'INTERMEDIATE', 'ADVANCED', 'EXPERT', 'NOVICE', 'BEGINNER', 'COMPETENT', 'PROFICIENT', 'MASTER', 'REMEMBER', 'UNDERSTAND', 'APPLY'));
+            CHECK (difficulty IN ('NO_EXPERIENCE', 'BASIC', 'INTERMEDIATE', 'ADVANCED', 'EXPERT', 'NOVICE', 'BEGINNER', 'COMPETENT', 'PROFICIENT', 'MASTER', 'REMEMBER', 'UNDERSTAND', 'APPLY', 'ANALYZE'));
         """)
         op.execute("""
             ALTER TABLE bank_question ADD CONSTRAINT ck_bank_question_difficulty
-            CHECK (difficulty IN ('NO_EXPERIENCE', 'BASIC', 'INTERMEDIATE', 'ADVANCED', 'EXPERT', 'NOVICE', 'BEGINNER', 'COMPETENT', 'PROFICIENT', 'MASTER', 'REMEMBER', 'UNDERSTAND', 'APPLY'));
+            CHECK (difficulty IN ('NO_EXPERIENCE', 'BASIC', 'INTERMEDIATE', 'ADVANCED', 'EXPERT', 'NOVICE', 'BEGINNER', 'COMPETENT', 'PROFICIENT', 'MASTER', 'REMEMBER', 'UNDERSTAND', 'APPLY', 'ANALYZE'));
         """)
 
 
