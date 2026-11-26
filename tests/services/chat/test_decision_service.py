@@ -75,6 +75,8 @@ def _use_gemini(monkeypatch, *, response=None, error=None, outcomes=None) -> dic
     monkeypatch.setattr(decision_service.settings, "google_api_key", SecretStr("secret"))
     monkeypatch.setattr(decision_service.settings, "decision_timeout_seconds", 12.0)
     monkeypatch.setattr(decision_service.settings, "decision_key_attempts", 3)
+    # Unit tests must not read the developer's local .env: pin the code default.
+    monkeypatch.setattr(decision_service.settings, "decision_model", "gemini-decision-1")
     async def empty_queries(*args, **kwargs):
         return "{}"
 
