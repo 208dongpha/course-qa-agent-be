@@ -2,7 +2,18 @@
 
 from __future__ import annotations
 
+import pytest
+
 from app.services import chat_retrieval_service, rag_service
+from app.services.embedding.gemini_embedding import GeminiEmbedding
+
+
+@pytest.fixture(autouse=True)
+def query_embedding(monkeypatch):
+    monkeypatch.setattr(
+        "app.services.embedding.gemini_embedding.GeminiEmbedding.__init__", lambda self, **_: None
+    )
+    monkeypatch.setattr(GeminiEmbedding, "embed_query", lambda self, query: [0.1])
 
 
 def _chunk(content: str, *, score: float, name: str) -> rag_service.ScoredChunk:
@@ -24,8 +35,9 @@ def test_low_cosine_score_can_still_answer_when_reranked_evidence_is_sufficient(
     )
     calls: dict[str, object] = {}
 
-    def retrieve(db, *, question, class_id, top_k=None):
+    def retrieve(db, *, question, class_id, top_k=None, query_vector=None):
         calls.update(question=question, class_id=class_id, top_k=top_k)
+        assert query_vector == [0.1]
         return [candidate]
 
     def rerank(question, chunks, *, top_k=None):
@@ -234,6 +246,25 @@ def test_retrieval_returns_no_source_when_no_live_class_chunks(monkeypatch) -> N
     assert decision.source == chat_retrieval_service.SOURCE_NONE
     assert decision.chunks == ()
     assert decision.top_score is None
+
+
+def test_failed_query_embedding_does_not_reenter_embedding_via_vector_store(monkeypatch):
+    error = RuntimeError("429 RESOURCE_EXHAUSTED: requests per day")
+
+    def fail_embedding(self, question):
+        raise error
+
+    def unexpected_text_search(*args, **kwargs):
+        pytest.fail("A text search would start another embedding attempt budget")
+
+    monkeypatch.setattr(GeminiEmbedding, "embed_query", fail_embedding)
+    monkeypatch.setattr(rag_service, "retrieve_class_chunks", unexpected_text_search)
+    monkeypatch.setattr(rag_service, "get_retrieval_threshold", lambda db: 0.8)
+
+    with pytest.raises(RuntimeError) as raised:
+        chat_retrieval_service.retrieve_for_chat(object(), question="Explain this", class_id="a")
+
+    assert raised.value is error
 
 
 def test_fail_fast_skips_rerank_when_top_candidate_below_unrelated_threshold(

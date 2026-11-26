@@ -20,6 +20,7 @@ from app.schemas.admin import (
     GeminiKeyUpdate,
     GeminiModelConfigRead,
     GeminiModelConfigUpdate,
+    GeminiModelCooldownRead,
 )
 from app.services import gemini_key_service
 
@@ -27,6 +28,17 @@ router = APIRouter()
 
 
 def _read(key: GeminiApiKey) -> GeminiKeyRead:
+    now = gemini_key_service._now()
+    active_model_cooldowns = [
+        GeminiModelCooldownRead(
+            model_id=item.model_id,
+            limit_type=item.limit_type,
+            cooldown_until=item.cooldown_until,
+            last_error=item.last_error,
+        )
+        for item in (getattr(key, "model_cooldowns", None) or ())
+        if (gemini_key_service._utc(item.cooldown_until) or now) > now
+    ]
     return GeminiKeyRead(
         id=key.id,
         name=key.name,
@@ -39,6 +51,7 @@ def _read(key: GeminiApiKey) -> GeminiKeyRead:
         max_daily_requests=getattr(key, "max_daily_requests", 1500) or 1500,
         available_models=list(key.available_models or []),
         cooldown_until=key.cooldown_until,
+        model_cooldowns=active_model_cooldowns,
         last_error=key.last_error,
         last_used_at=key.last_used_at,
         created_at=key.created_at,

@@ -116,7 +116,6 @@ def retrieve_for_chat(
 
     threshold_high = rag_service.get_retrieval_threshold(db)
     threshold_low = rag_service.get_unrelated_threshold(db)
-    query_vector: list[float] | None = None
     if not question or not question.strip():
         return RetrievalDecision(
             question=question,
@@ -128,25 +127,12 @@ def retrieve_for_chat(
             chunks=(),
         )
     try:
-        try:
-            from app.services.embedding.gemini_embedding import GeminiEmbedding
-            query_vector = GeminiEmbedding(db=db).embed_query(question)
-        except Exception:
-            logger.warning("Pre-computing query embedding failed; falling back to text query.", exc_info=True)
-            query_vector = None
+        from app.services.embedding.gemini_embedding import GeminiEmbedding
 
-        retrieval_kwargs: dict[str, Any] = {
-            "question": question,
-            "class_id": class_id,
-            "top_k": RERANK_CANDIDATES,
-        }
-        if query_vector is not None:
-            import inspect
-            sig = inspect.signature(rag_service.retrieve_class_chunks)
-            if "query_vector" in sig.parameters or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()):
-                retrieval_kwargs["query_vector"] = query_vector
-
-        candidates = rag_service.retrieve_class_chunks(db, **retrieval_kwargs)
+        query_vector = GeminiEmbedding(db=db).embed_query(question)
+        candidates = rag_service.retrieve_class_chunks(
+            db, question=question, class_id=class_id, top_k=RERANK_CANDIDATES, query_vector=query_vector
+        )
         if search_query_en and search_query_en.strip() and search_query_en.strip().lower() != question.strip().lower():
             try:
                 en_candidates = rag_service.retrieve_class_chunks(

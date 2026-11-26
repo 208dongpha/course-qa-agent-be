@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
 import pytest
@@ -15,6 +15,7 @@ from sqlalchemy.pool import StaticPool
 from app import models  # noqa: F401  (register tables)
 from app.config import settings
 from app.core.database import Base, get_session_local, reset_engine
+from app.models.gemini_key import GeminiApiKey
 from app.services import gemini_key_service as keys
 from app.services.llm import gateway
 
@@ -213,6 +214,61 @@ def test_mark_key_failure_disables_an_invalid_key(db_session):
     assert "not valid" in key.last_error.lower()
 
 
+def test_mark_key_failure_ignores_invalid_request(db_session):
+    key = keys.create_key(db_session, name="Valid", api_key="AIzaSyValid9999")
+
+    keys.mark_key_failure(db_session, key, "400 INVALID_ARGUMENT: invalid input", now=NOW)
+
+    assert (key.status, key.cooldown_until, key.last_error) == (keys.STATUS_ACTIVE, None, "")
+
+
+@pytest.mark.parametrize("late_success", [False, True])
+def test_an_in_flight_request_cannot_clear_a_new_daily_cooldown(db_session, late_success):
+    key = keys.create_key(db_session, name="Shared", api_key="AIzaSyShared8888")
+    keys.mark_key_failure(db_session, key, "429 RESOURCE_EXHAUSTED", now=NOW)
+    started = NOW + timedelta(minutes=2)
+
+    with Session(db_session.get_bind()) as overlapping_session:
+        in_flight_key = overlapping_session.get(GeminiApiKey, key.id)
+        keys.mark_key_failure(db_session, key, "429 requests per day limit exceeded", now=started)
+        if late_success:
+            keys.touch_key(overlapping_session, in_flight_key, now=started)
+        else:
+            keys.mark_key_failure(overlapping_session, in_flight_key, TimeoutError(), now=started)
+
+    db_session.refresh(key)
+    assert key.cooldown_until.replace(tzinfo=UTC) == datetime(2026, 10, 27, 7, tzinfo=UTC)
+    assert "per day" in key.last_error
+
+
+def test_daily_quota_uses_failure_time_when_waiting_for_row_lock(db_session, monkeypatch):
+    key = keys.create_key(db_session, name="Shared", api_key="AIzaSyShared8888")
+    midnight = datetime(2026, 10, 27, 7, tzinfo=UTC)
+    now = midnight - timedelta(microseconds=1)
+    lock_key = keys._lock_key
+
+    def delayed_lock(db, key):
+        nonlocal now
+        now = midnight
+        return lock_key(db, key)
+
+    monkeypatch.setattr(keys, "_now", lambda value=None: value or now)
+    monkeypatch.setattr(keys, "_lock_key", delayed_lock)
+    keys.mark_key_failure(db_session, key, "429 requests per day limit exceeded")
+
+    assert key.cooldown_until.replace(tzinfo=UTC) == midnight
+
+
+def test_earlier_daily_quota_error_does_not_replace_newer_reset(db_session):
+    key = keys.create_key(db_session, name="Shared", api_key="AIzaSyShared8888")
+    midnight = datetime(2026, 10, 27, 7, tzinfo=UTC)
+    error = "429 requests per day limit exceeded"
+    keys.mark_key_failure(db_session, key, error, now=midnight)
+    keys.mark_key_failure(db_session, key, error, now=midnight - timedelta(microseconds=1))
+
+    assert key.cooldown_until.replace(tzinfo=UTC) == datetime(2026, 10, 28, 7, tzinfo=UTC)
+
+
 def test_available_chat_models_excludes_non_chat_models(db_session):
     key = keys.create_key(db_session, name="Mixed", api_key="AIzaSyMixed7777")
     key.available_models = [
@@ -294,7 +350,8 @@ def test_gateway_fails_over_to_the_next_key_after_a_rate_limit(db_session, monke
 
     assert chunks == ["answer"]
     assert calls == ["AIzaSyFirst1111", "AIzaSySecond2222"]
-    assert first.cooldown_until is not None
+    assert first.cooldown_until is None
+    assert keys.effective_status(first, model=MODEL) == keys.STATUS_COOLDOWN
     assert second.last_used_at is not None
 
 
@@ -353,7 +410,8 @@ def test_gateway_does_not_restart_after_a_mid_stream_limit(db_session, monkeypat
         asyncio.run(_collect_stream(gateway.astream_chat(db_session, ["hi"], model=MODEL)))
 
     assert calls == ["AIzaSyPartial3333"]
-    assert first.cooldown_until is not None
+    assert first.cooldown_until is None
+    assert keys.effective_status(first, model=MODEL) == keys.STATUS_COOLDOWN
 
 
 def test_gateway_rotates_before_the_first_chunk_without_a_restart(db_session, monkeypatch):
@@ -423,3 +481,75 @@ def test_scope_decisions_can_use_key_without_generative_model_listing(db_session
 
     assert resolved is not None
     assert resolved.key_id == key.id
+
+
+def test_model_scoped_cooldown_isolates_embedding_from_chat(db_session):
+    key = keys.create_key(db_session, name="Shared", api_key="AIzaSyShared1111")
+    embed_model = "models/gemini-embedding-001"
+    chat_model = MODEL
+
+    keys.mark_key_failure(
+        db_session,
+        key,
+        "429 RESOURCE_EXHAUSTED: requests per day limit exceeded",
+        model=embed_model,
+        now=NOW,
+    )
+
+    assert key.cooldown_until is None
+    assert keys.effective_status(key) == keys.STATUS_ACTIVE
+    assert keys.effective_status(key, model=embed_model, now=NOW) == keys.STATUS_COOLDOWN
+    assert keys.effective_status(key, model=chat_model, now=NOW) == keys.STATUS_ACTIVE
+    assert keys.select_key(db_session, model=embed_model, now=NOW) is None
+    assert keys.select_key(db_session, model=chat_model, now=NOW).id == key.id
+
+
+def test_key_level_failures_block_all_models(db_session):
+    key = keys.create_key(db_session, name="Credits", api_key="AIzaSyCredits1111")
+
+    keys.mark_key_failure(
+        db_session,
+        key,
+        "429 insufficient_quota: credit_balance_exhausted",
+        model=MODEL,
+        now=NOW,
+    )
+
+    assert key.cooldown_until is not None
+    assert keys.effective_status(key, now=NOW) == keys.STATUS_COOLDOWN
+    assert keys.select_key(db_session, model="models/gemini-embedding-001", now=NOW) is None
+    assert keys.select_key(db_session, model=MODEL, now=NOW) is None
+
+
+def test_set_status_active_clears_model_cooldowns(db_session):
+    key = keys.create_key(db_session, name="Reset", api_key="AIzaSyReset1111")
+    keys.mark_key_failure(
+        db_session,
+        key,
+        "429 RESOURCE_EXHAUSTED: per minute limit exceeded",
+        model=MODEL,
+        now=NOW,
+    )
+    assert keys.select_key(db_session, model=MODEL, now=NOW) is None
+
+    keys.set_status(db_session, key, keys.STATUS_ACTIVE)
+
+    assert key.model_cooldowns == []
+    assert keys.select_key(db_session, model=MODEL, now=NOW).id == key.id
+
+
+def test_touch_key_clears_expired_model_cooldown(db_session):
+    key = keys.create_key(db_session, name="Touch", api_key="AIzaSyTouch1111")
+    embed_model = "models/gemini-embedding-001"
+    keys.mark_key_failure(
+        db_session,
+        key,
+        "429 RESOURCE_EXHAUSTED: per minute limit exceeded {'retryDelay': '10s'}",
+        model=embed_model,
+        now=NOW,
+    )
+    later = NOW + timedelta(seconds=15)
+    keys.touch_key(db_session, key, model=embed_model, now=later)
+
+    db_session.refresh(key)
+    assert key.model_cooldowns == []
