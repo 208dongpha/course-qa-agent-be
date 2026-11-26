@@ -160,9 +160,32 @@ def _content_gap_turns(
                 "answered_at": answered_at,
                 "is_web": web is not None,
                 "pedagogy": _pedagogy_from_trace(web or course),
+                # AI-196: the cited document IDs let the digest attribute a turn
+                # to a syllabus unit when the material was explicitly linked.
+                "document_ids": _cited_document_ids(chosen),
             }
         )
     return turns
+
+
+def _cited_document_ids(message: ChatMessage | None) -> list[str]:
+    """Document IDs the answer cited, for unit attribution (AI-196).
+
+    Citations are stored as ``asdict(Source)`` dicts; only ``document_id`` is
+    read here. A missing or malformed citation list yields no IDs rather than
+    failing the whole digest.
+    """
+
+    if message is None:
+        return []
+    ids: list[str] = []
+    for citation in message.citations or []:
+        if not isinstance(citation, dict):
+            continue
+        document_id = citation.get("document_id")
+        if isinstance(document_id, str) and document_id and document_id not in ids:
+            ids.append(document_id)
+    return ids
 
 
 def _match_category_for_question(question_text: str, categories: list[ClassCategory]) -> uuid.UUID | None:

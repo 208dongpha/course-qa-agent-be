@@ -27,6 +27,9 @@ class Settings(BaseSettings):
         content_gap_search_count: Minimum searches needed to flag a content gap.
         content_gap_student_percentage: Percentage of students querying before gap is flagged.
         content_gap_window_days: Time window in days for content gap analysis.
+        content_gap_digest_window_days: Window length for the weekly digest (AI-196).
+        content_gap_digest_interval_seconds: How often the scheduled digest pass runs.
+        content_gap_digest_scheduler_enabled: Whether the in-process digest loop runs.
         embedding_model: Model identifier for dense embeddings.
         embedding_device: Hardware accelerator device for embeddings ('cpu', 'cuda', or None for auto).
         llm_model: Model identifier for Google Gemini generative AI.
@@ -92,6 +95,20 @@ class Settings(BaseSettings):
     content_gap_search_count: ClassVar[int] = 3
     content_gap_student_percentage: ClassVar[float] = 0.10
     content_gap_window_days: ClassVar[int] = 30
+    # AI-196: the weekly digest is a separate, shorter window than the 30-day
+    # dashboard. Configurable so a course that runs on 2-week blocks can widen it.
+    content_gap_digest_window_days: int = Field(
+        default=7, ge=1, le=90, validation_alias="CONTENT_GAP_DIGEST_WINDOW_DAYS"
+    )
+    # How often the scheduled digest pass runs. The digest itself is idempotent
+    # per window, so a frequent check only costs one cheap query when nothing is due.
+    content_gap_digest_interval_seconds: int = Field(
+        default=3600, ge=60, le=86400, validation_alias="CONTENT_GAP_DIGEST_INTERVAL_SECONDS"
+    )
+    # The loop is on by default; set false to rely on the on-demand endpoint only.
+    content_gap_digest_scheduler_enabled: bool = Field(
+        default=True, validation_alias="CONTENT_GAP_DIGEST_SCHEDULER_ENABLED"
+    )
 
     # Model configuration
     embedding_model: str = Field(default="gemini-embedding-2", validation_alias="EMBEDDING_MODEL")

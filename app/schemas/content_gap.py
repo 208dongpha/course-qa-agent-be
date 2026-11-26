@@ -121,3 +121,56 @@ class ContentGapDashboardResponse(BaseModel):
         description="All analyzed course topics sorted by deficit severity",
     )
     last_updated_at: datetime = Field(..., description="Timestamp of when analytics were computed")
+
+
+class ContentGapDigestUnit(BaseModel):
+    """One syllabus unit's aggregate for a digest window (AI-196).
+
+    Counts only: no question text and no student identity is ever included.
+    """
+
+    unit_number: int | None = Field(
+        default=None, description="Syllabus unit number; null when the class has no roadmap"
+    )
+    unit_title: str = Field(..., description="Unit title from the syllabus roadmap")
+    question_count: int = Field(default=0, description="Questions asked in this window")
+    distinct_students: int = Field(default=0, description="Distinct students who asked")
+    web_fallback_count: int = Field(
+        default=0, description="Questions that needed a web search fallback"
+    )
+    previous_question_count: int = Field(
+        default=0, description="Questions asked in the comparison window"
+    )
+    previous_distinct_students: int = Field(
+        default=0, description="Distinct students in the comparison window"
+    )
+    question_delta: int = Field(default=0, description="question_count - previous_question_count")
+    student_delta: int = Field(default=0, description="distinct_students - previous_distinct_students")
+
+
+class ContentGapDigestResponse(BaseModel):
+    """A weekly Content Gap digest grouped by syllabus unit (AI-196).
+
+    Separate from :class:`ContentGapDashboardResponse`, which is the 30-day
+    live view. This is a stored snapshot of a shorter, configurable window.
+    """
+
+    class_id: uuid.UUID = Field(..., description="Target class UUID")
+    window_days: int = Field(..., description="Configured window length in days")
+    window_start: datetime = Field(..., description="Inclusive start of the window")
+    window_end: datetime = Field(..., description="Exclusive end of the window")
+    previous_window_start: datetime = Field(
+        ..., description="Inclusive start of the comparison window"
+    )
+    previous_window_end: datetime = Field(
+        ..., description="Exclusive end of the comparison window"
+    )
+    total_questions: int = Field(default=0, description="Questions across all units")
+    total_distinct_students: int = Field(default=0, description="Distinct students across all units")
+    total_question_delta: int = Field(
+        default=0, description="Total questions minus the previous window's total"
+    )
+    units: list[ContentGapDigestUnit] = Field(
+        default_factory=list, description="Per-unit aggregates, largest question count first"
+    )
+    generated_at: datetime = Field(..., description="When this snapshot was generated")

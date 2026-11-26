@@ -78,12 +78,21 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
     except Exception:
         logger.warning("Cross Encoder warm-up failed; will load on demand.", exc_info=True)
     expiration_task = asyncio.create_task(_expire_tickets_periodically())
+    digest_task = (
+        asyncio.create_task(_generate_content_gap_digests_periodically())
+        if settings.content_gap_digest_scheduler_enabled
+        else None
+    )
     try:
         yield
     finally:
         expiration_task.cancel()
         with suppress(asyncio.CancelledError):
             await expiration_task
+        if digest_task is not None:
+            digest_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await digest_task
 
 
 def _expire_tickets_once() -> int:
@@ -105,6 +114,31 @@ async def _expire_tickets_periodically() -> None:
                 logger.info("Expired %s unanswered tickets after seven days.", expired)
         except Exception:
             logger.warning("Ticket expiration pass failed; will retry.", exc_info=True)
+
+
+def _generate_content_gap_digests_once() -> int:
+    from app.services.content_gap_digest_service import generate_due_digests
+
+    session_local = get_session_local(settings.database_url)
+    with session_local() as db:
+        return generate_due_digests(db)
+
+
+async def _generate_content_gap_digests_periodically() -> None:
+    """Store the weekly digest for any class whose current window is missing (AI-196).
+
+    The digest is idempotent per window, so this pass is cheap when nothing is
+    due and safe to run more often than weekly.
+    """
+
+    while True:
+        await asyncio.sleep(settings.content_gap_digest_interval_seconds)
+        try:
+            generated = await asyncio.to_thread(_generate_content_gap_digests_once)
+            if generated:
+                logger.info("Generated weekly content gap digests for %s class(es).", generated)
+        except Exception:
+            logger.warning("Content gap digest pass failed; will retry.", exc_info=True)
 
 
 _expose_api_docs = settings.app_env != "production"
