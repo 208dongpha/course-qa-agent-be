@@ -227,7 +227,9 @@ def test_below_threshold_skill_is_not_attained(db_session: Session) -> None:
     assert _rows(db_session) == []
 
 
-def test_insufficient_sample_is_not_attained(db_session: Session) -> None:
+def test_small_sample_still_attains(db_session: Session) -> None:
+    """The blueprint spreads a fixed total across every skill x tier, so cells
+    routinely hold 1-2 questions. Those must still count."""
     trainer, student, clazz = _class(db_session)
     skill = _skill(db_session, clazz, "OOP_DESIGN")
     quiz = _quiz(db_session, clazz, trainer)
@@ -236,7 +238,10 @@ def test_insufficient_sample_is_not_attained(db_session: Session) -> None:
 
     grade_attempt(db_session, attempt.id)
 
-    assert _rows(db_session) == []
+    rows = _rows(db_session)
+    assert len(rows) == 1
+    assert rows[0].skill_id == skill.id
+    assert rows[0].level == "NO_EXPERIENCE"
 
 
 def test_mixed_skills_only_attains_the_passing_skill(db_session: Session) -> None:
