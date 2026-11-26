@@ -77,6 +77,9 @@ question-bank-gen-prompt:
     Target Question Types: {question_types}
     Total Questions Requested: {num_questions}
 
+    Questions already in the bank for this skill (do NOT repeat or paraphrase any of these):
+    {existing_questions_context}
+
     Source Document Content & Notes:
     {document_content}
 

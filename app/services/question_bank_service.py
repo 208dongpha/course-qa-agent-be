@@ -507,6 +507,29 @@ def generate_questions_from_documents(
     skills_to_run: list[Skill | None] = available_skills if available_skills else [None]
     levels = req.difficulty_levels or ["REMEMBER", "UNDERSTAND", "APPLY", "ANALYZE"]
 
+    # Fetch the existing stems per skill before the worker threads start: a Session
+    # is not thread-safe, and without this the model cannot avoid repeating items
+    # that already sit in the bank for the same skill.
+    existing_stems_by_skill: dict[uuid.UUID, list[str]] = {}
+    skill_ids_to_run = [s.id for s in available_skills if s is not None]
+    if skill_ids_to_run:
+        stem_rows = db.execute(
+            select(BankQuestion.skill_id, BankQuestion.question)
+            .where(
+                BankQuestion.class_id == class_id,
+                BankQuestion.skill_id.in_(skill_ids_to_run),
+            )
+            .order_by(BankQuestion.created_at.desc())
+        ).all()
+        for skill_id, stem in stem_rows:
+            existing_stems_by_skill.setdefault(skill_id, []).append(stem)
+
+    def _existing_context_for(skill_obj: Skill | None) -> str:
+        stems = existing_stems_by_skill.get(skill_obj.id, []) if skill_obj else []
+        if not stems:
+            return "(No existing questions for this skill yet. Every topic is fresh.)"
+        return "\n".join(f"- {stem[:130]}" for stem in stems[:25])
+
     def _match_unit_for_skill(skill_obj: Skill | None) -> SyllabusUnit | None:
         if not syllabus_units or not skill_obj:
             return syllabus_units[0] if syllabus_units else None
@@ -595,6 +618,7 @@ def generate_questions_from_documents(
             difficulty_breakdown=diff_breakdown,
             question_types=", ".join(req.question_types),
             num_questions=per_skill_count,
+            existing_questions_context=_existing_context_for(target_s),
             document_content=document_content,
         )
 
