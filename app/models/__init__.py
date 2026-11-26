@@ -15,7 +15,7 @@ from app.models.content_gap_digest import ContentGapDigest  # noqa: F401
 from app.models.course import Class, ClassConfig, ClassTrainer, Course, Enrollment  # noqa: F401
 from app.models.document import Document, SyllabusUnit  # noqa: F401
 from app.models.email_outbox import EmailOutbox  # noqa: F401
-from app.models.gemini_key import GeminiApiKey  # noqa: F401
+from app.models.gemini_key import GeminiApiKey, GeminiKeyModelCooldown  # noqa: F401
 from app.models.import_job import ImportBatch, ImportRow  # noqa: F401
 from app.models.question_bank import BankQuestion, BankQuestionOption  # noqa: F401
 from app.models.quiz import (  # noqa: F401

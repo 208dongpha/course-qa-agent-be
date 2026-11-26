@@ -258,10 +258,19 @@ class QdrantStore:
         # Ensure collection exists before initializing QdrantVectorStore
         self._ensure_collection(vector_size)
 
+        # Validate against the configured dimension without a provider call for dummy text.
+        QdrantVectorStore._validate_collection_for_dense(
+            client=self.client,
+            collection_name=self.collection_name,
+            vector_name=QdrantVectorStore.VECTOR_NAME,
+            distance=Distance.COSINE,
+            dense_embeddings=[0.0] * vector_size,
+        )
         self.vector_store = QdrantVectorStore(
             client=self.client,
             collection_name=self.collection_name,
             embedding=self.embeddings,
+            validate_collection_config=False,
         )
 
     def _ensure_collection(self, vector_size: int) -> None:
@@ -290,19 +299,6 @@ class QdrantStore:
                 field_schema=PayloadSchemaType.KEYWORD,
                 wait=True,
             )
-
-    @retry(
-        retry=retry_if_exception(_is_retryable_qdrant_error),
-        wait=wait_exponential(multiplier=1, min=2, max=10),
-        stop=stop_after_attempt(5),
-        before_sleep=lambda retry_state: logger.warning(
-            "Retrying Qdrant add_documents... Attempt %s. Error: %s",
-            retry_state.attempt_number,
-            getattr(retry_state.outcome, "exception", lambda: None)() or "unknown error",
-        ),
-    )
-    def _add_documents_via_store(self, documents: list[Document]) -> list[str]:
-        return self.vector_store.add_documents(documents)
 
     @retry(
         retry=retry_if_exception(_is_retryable_qdrant_error),
@@ -348,9 +344,11 @@ class QdrantStore:
             return []
 
         if embedding_texts is None:
-            return self._add_documents_via_store(documents)
+            embedding_texts = [doc.page_content for doc in documents]
+            point_ids = [doc.id or uuid.uuid4().hex for doc in documents]
+        else:
+            point_ids = [uuid.uuid4().hex for _ in documents]
 
-        point_ids = [uuid.uuid4().hex for _ in documents]
         # Embed once so the embedder can apply its own provider pacing; only the
         # Qdrant upsert is batched.
         vectors = self.embeddings.embed_documents(embedding_texts)
@@ -372,15 +370,6 @@ class QdrantStore:
             self._upsert_points(points)
         return [str(p_id) for p_id in point_ids]
 
-    @retry(
-        wait=wait_exponential(multiplier=1, min=2, max=10),
-        stop=stop_after_attempt(5),
-        before_sleep=lambda retry_state: logger.warning(
-            "Retrying Qdrant similarity search... Attempt %s. Error: %s",
-            retry_state.attempt_number,
-            getattr(retry_state.outcome, "exception", lambda: None)() or "unknown error",
-        ),
-    )
     def similarity_search(self, query: str, k: int | None = None) -> list[Document]:
         """Perform semantic search on the vector store.
 
@@ -391,18 +380,8 @@ class QdrantStore:
         Returns:
             list[Document]: The top k most similar documents from the vector store.
         """
-        k = k or settings.retriever_top_k
-        return self.vector_store.similarity_search(query, k=k)
+        return [document for document, _ in self.similarity_search_with_score(query, k=k)]
 
-    @retry(
-        wait=wait_exponential(multiplier=1, min=2, max=10),
-        stop=stop_after_attempt(5),
-        before_sleep=lambda retry_state: logger.warning(
-            "Retrying Qdrant scored search... Attempt %s. Error: %s",
-            retry_state.attempt_number,
-            getattr(retry_state.outcome, "exception", lambda: None)() or "unknown error",
-        ),
-    )
     def similarity_search_with_score(
         self,
         query: str,
@@ -425,18 +404,8 @@ class QdrantStore:
         Returns:
             list[tuple[Document, float]]: Chunks paired with their similarity score.
         """
-        k = k or settings.retriever_top_k
-        query_filter = None
-        if class_id:
-            query_filter = Filter(
-                must=[
-                    FieldCondition(
-                        key="metadata.class_id",
-                        match=MatchValue(value=str(class_id)),
-                    )
-                ]
-            )
-        return self.vector_store.similarity_search_with_score(query, k=k, filter=query_filter)
+        embedding = self.embeddings.embed_query(query)
+        return self.similarity_search_by_vector_with_score(embedding, k=k, class_id=class_id)
 
     @retry(
         wait=wait_exponential(multiplier=1, min=2, max=10),

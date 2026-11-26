@@ -7,7 +7,7 @@ from sqlalchemy.orm import Session
 
 from app.config import settings
 from app.core.database import get_session_local
-from app.services import document_service
+from app.services import document_service, gemini_key_service
 from app.services.embedding.gemini_embedding import GeminiEmbedding
 from app.services.ingestion.chunker import build_chunk_context, chunk_document
 from app.services.ingestion.cleaner import clean_marker_markdown
@@ -25,9 +25,9 @@ def _failure_reason(error: Exception) -> str:
     """Return a short message suitable for the trainer-facing UI."""
     message = str(error)
     upper_message = message.upper()
+    if gemini_key_service.is_daily_quota_error(error):
+        return "Gemini embedding quota is exhausted for today. Retry tomorrow."
     if "RESOURCE_EXHAUSTED" in upper_message or "QUOTA" in upper_message:
-        if "PER DAY" in upper_message or "PERDAY" in upper_message:
-            return "Gemini embedding quota is exhausted for today. Retry tomorrow."
         return "Gemini embedding rate limit was hit repeatedly. Wait a minute, then retry the document."
     if isinstance(error, FileNotFoundError):
         return "The stored source file could not be found. Upload the document again."

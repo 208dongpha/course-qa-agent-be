@@ -89,11 +89,13 @@ def _text(content: Any) -> str:
 def _record_success(
     db: Session,
     resolved: gemini_key_service.ResolvedGeminiKey,
+    *,
+    model: str | None = None,
 ) -> None:
     if resolved.key is None:
         return
     try:
-        gemini_key_service.touch_key(db, resolved.key)
+        gemini_key_service.touch_key(db, resolved.key, model=model)
     except Exception:
         logger.exception("Failed to mark Gemini key %s as used.", resolved.key_id)
 
@@ -102,11 +104,13 @@ def _mark_failure(
     db: Session,
     resolved: gemini_key_service.ResolvedGeminiKey,
     error: BaseException,
+    *,
+    model: str | None = None,
 ) -> None:
     if resolved.key is None:
         return
     try:
-        gemini_key_service.mark_key_failure(db, resolved.key, error)
+        gemini_key_service.mark_key_failure(db, resolved.key, error, model=model)
     except Exception:
         logger.exception("Failed to record Gemini key failure for %s.", resolved.key_id)
 
@@ -249,7 +253,7 @@ async def astream_chat(
                     winner = winner or (task, resolved)
                     continue
                 last_error = error
-                _mark_failure(db, resolved, error)
+                _mark_failure(db, resolved, error, model=current_model)
                 if not key_switch:
                     raise error
                 if resolved.key_id is not None:
@@ -270,7 +274,7 @@ async def astream_chat(
                     for task in pending:
                         resolved = tasks[task]
                         last_error = timeout_error
-                        _mark_failure(db, resolved, timeout_error)
+                        _mark_failure(db, resolved, timeout_error, model=current_model)
                         if resolved.key_id is not None:
                             excluded.add(resolved.key_id)
                         attempt += 1
@@ -294,7 +298,7 @@ async def astream_chat(
 
             stream, first_text = opened
             primary = resolved
-            _record_success(db, primary)
+            _record_success(db, primary, model=current_model)
             if primary.key_id is not None:
                 _last_good_keys[gemini_key_service.model_id(current_model)] = primary.key_id
                 _busy_keys.add(primary.key_id)
@@ -312,7 +316,7 @@ async def astream_chat(
                         yield text
             except Exception as error:
                 last_error = error
-                _mark_failure(db, primary, error)
+                _mark_failure(db, primary, error, model=current_model)
                 # AI-186 AC-03: once a chunk has reached the client, a retry
                 # would repeat content the student has already read. Fail the
                 # turn instead of restarting the stream.
@@ -376,7 +380,7 @@ def invoke_chat(
                     llm = get_llm_model(model=current_model, api_key=resolved.api_key)
                     response = llm.invoke(messages)
                     answer = _text(getattr(response, "content", response))
-                    _record_success(session, resolved)
+                    _record_success(session, resolved, model=current_model)
                     if resolved.key_id is not None:
                         _last_good_keys[gemini_key_service.model_id(current_model)] = (
                             resolved.key_id
@@ -384,7 +388,7 @@ def invoke_chat(
                     return answer
                 except Exception as error:
                     last_error = error
-                    _mark_failure(session, resolved, error)
+                    _mark_failure(session, resolved, error, model=current_model)
                     if not _auto_switch_enabled(session, auto_switch):
                         raise
                     if resolved.key_id is None:
@@ -463,7 +467,7 @@ async def ainvoke_chat(
                                 stats.as_dict(),
                             )
                     answer = _text(getattr(response, "content", response))
-                    _record_success(session, resolved)
+                    _record_success(session, resolved, model=current_model)
                     if resolved.key_id is not None:
                         _last_good_keys[gemini_key_service.model_id(current_model)] = (
                             resolved.key_id
@@ -471,7 +475,7 @@ async def ainvoke_chat(
                     return answer
                 except Exception as error:
                     last_error = error
-                    _mark_failure(session, resolved, error)
+                    _mark_failure(session, resolved, error, model=current_model)
                     if not _auto_switch_enabled(session, auto_switch):
                         raise
                     if resolved.key_id is None:

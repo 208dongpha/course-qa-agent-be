@@ -315,24 +315,33 @@ def _resolve_key(
     return resolved.api_key, resolved
 
 
-def _record_success(provider: str, db: Session | None, record: Any) -> None:
+def _record_success(
+    provider: str, db: Session | None, record: Any, *, model: str | None = None
+) -> None:
     """Mark a pool key as used after a successful decision."""
     key = getattr(record, "key", None)
     if db is None or key is None:
         return
     try:
-        gemini_key_service.touch_key(db, key)
+        gemini_key_service.touch_key(db, key, model=model)
     except Exception:
         logger.exception("Failed to record Decisions API key use.")
 
 
-def _record_failure(provider: str, db: Session | None, record: Any, error: BaseException) -> None:
+def _record_failure(
+    provider: str,
+    db: Session | None,
+    record: Any,
+    error: BaseException,
+    *,
+    model: str | None = None,
+) -> None:
     """Record a failed pool key so key resolution can rotate to another key."""
     key = getattr(record, "key", None)
     if db is None or key is None:
         return
     try:
-        gemini_key_service.mark_key_failure(db, key, error)
+        gemini_key_service.mark_key_failure(db, key, error, model=model)
     except Exception:
         logger.exception("Failed to record Decisions API key failure.")
 
@@ -376,7 +385,7 @@ async def _call_provider[DecisionResult](
             decision = parse(response)
         except Exception as exc:
             last_error = exc
-            _record_failure(provider, db, record, exc)
+            _record_failure(provider, db, record, exc, model=model)
             key_id = getattr(record, "key_id", None)
             if key_id is None:
                 raise
@@ -388,7 +397,7 @@ async def _call_provider[DecisionResult](
             excluded.add(key_id)
             continue
 
-        _record_success(provider, db, record)
+        _record_success(provider, db, record, model=model)
         return decision
 
     raise last_error or RuntimeError("No usable Decisions API key.")

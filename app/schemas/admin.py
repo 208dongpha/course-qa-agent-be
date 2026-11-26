@@ -364,6 +364,13 @@ class GeminiKeyUpdate(BaseModel):
     status: Literal["active", "paused"] | None = None
 
 
+class GeminiModelCooldownRead(BaseModel):
+    model_id: str
+    limit_type: str
+    cooldown_until: datetime
+    last_error: str = ""
+
+
 class GeminiKeyRead(BaseModel):
     id: uuid.UUID
     name: str
@@ -376,6 +383,7 @@ class GeminiKeyRead(BaseModel):
     max_daily_requests: int = 1500
     available_models: list[str] = []
     cooldown_until: datetime | None = None
+    model_cooldowns: list[GeminiModelCooldownRead] = []
     last_error: str = ""
     last_used_at: datetime | None = None
     created_at: datetime
