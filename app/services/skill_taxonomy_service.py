@@ -56,7 +56,11 @@ DEFAULT_THRESHOLDS: dict[str, int] = {
 }
 
 DEFAULT_ANOMALY_THRESHOLD = 80
-DEFAULT_MIN_SAMPLE_SIZE = 3
+# One graded question per (skill, difficulty) cell is enough to score that cell.
+# The quiz blueprint spreads a fixed total across every skill x tier, so cells
+# routinely hold 1-2 questions; a threshold of 3 marked them all
+# INSUFFICIENT_DATA and no student ever attained a skill.
+DEFAULT_MIN_SAMPLE_SIZE = 1
 
 
 def normalize_skill_code(val: str | None) -> str:
