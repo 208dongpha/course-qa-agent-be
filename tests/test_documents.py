@@ -546,14 +546,6 @@ def test_failed_replacement_does_not_supersede_indexed_version(
     )
     monkeypatch.setattr(ingestion_service, "QdrantStore", lambda embeddings: qdrant)
     monkeypatch.setattr(ingestion_service, "GeminiEmbedding", lambda **_: object())
-    monkeypatch.setattr(
-        ingestion_service,
-        "markdown_chunker",
-        lambda _text, metadata: [SimpleNamespace(page_content="new", metadata={})],
-    )
-    monkeypatch.setattr(
-        ingestion_service, "recursive_chunker", lambda docs, *args, **kwargs: docs
-    )
     supersede = MagicMock()
     monkeypatch.setattr(document_service, "supersede_older_versions", supersede)
 

@@ -25,7 +25,6 @@ def test_process_document_indexes_unrelated_material_and_marks_document_indexed(
     path.write_text("Kitchen recipes", encoding="utf-8")
     record = _record(path)
     db = MagicMock()
-    chunks = [SimpleNamespace(page_content="lesson text", metadata={})]
     qdrant = MagicMock()
 
     monkeypatch.setattr(document_service, "get_document", lambda _db, _id: record)
@@ -39,14 +38,13 @@ def test_process_document_indexes_unrelated_material_and_marks_document_indexed(
     monkeypatch.setattr(ingestion_service, "_load_document", lambda _path: {"markdown": "# Kitchen recipes\nBread dough", "images": {}})
     monkeypatch.setattr(ingestion_service, "QdrantStore", lambda embeddings: qdrant)
     monkeypatch.setattr(ingestion_service, "GeminiEmbedding", lambda **_: object())
-    monkeypatch.setattr(ingestion_service, "markdown_chunker", lambda _text, metadata: chunks)
-    monkeypatch.setattr(ingestion_service, "recursive_chunker", lambda docs, *args, **kwargs: docs)
 
     ingestion_service.process_document(db, record.id)
 
     assert record.status == "indexed"
+    chunks = qdrant.add_documents.call_args.args[0]
     assert chunks[0].metadata["chunk_index"] == 0
-    assert qdrant.add_documents.call_args.args[0] == chunks
+    assert "Bread dough" in chunks[0].page_content
     db.commit.assert_called_once()
     db.get.assert_not_called()
 
@@ -108,12 +106,6 @@ def test_process_document_marks_failed_and_removes_partial_vectors(monkeypatch, 
     monkeypatch.setattr(ingestion_service, "_load_document", lambda _path: {"markdown": "lesson", "images": {}})
     monkeypatch.setattr(ingestion_service, "QdrantStore", lambda embeddings: qdrant)
     monkeypatch.setattr(ingestion_service, "GeminiEmbedding", lambda **_: object())
-    monkeypatch.setattr(
-        ingestion_service,
-        "markdown_chunker",
-        lambda _text, metadata: [SimpleNamespace(page_content="lesson", metadata={})],
-    )
-    monkeypatch.setattr(ingestion_service, "recursive_chunker", lambda docs, *args, **kwargs: docs)
 
     ingestion_service.process_document(db, record.id)
 
@@ -182,12 +174,6 @@ def test_process_document_stops_if_document_is_deleted_during_parsing(monkeypatc
     )
     monkeypatch.setattr(ingestion_service, "QdrantStore", lambda embeddings: qdrant)
     monkeypatch.setattr(ingestion_service, "GeminiEmbedding", lambda **_: object())
-    monkeypatch.setattr(
-        ingestion_service,
-        "markdown_chunker",
-        lambda _text, metadata: [SimpleNamespace(page_content="lesson", metadata={})],
-    )
-    monkeypatch.setattr(ingestion_service, "recursive_chunker", lambda docs, *args, **kwargs: docs)
 
     ingestion_service.process_document(db, record.id)
 
@@ -216,12 +202,6 @@ def test_process_document_purges_vectors_if_document_is_deleted_during_upsert(
     )
     monkeypatch.setattr(ingestion_service, "QdrantStore", lambda embeddings: qdrant)
     monkeypatch.setattr(ingestion_service, "GeminiEmbedding", lambda **_: object())
-    monkeypatch.setattr(
-        ingestion_service,
-        "markdown_chunker",
-        lambda _text, metadata: [SimpleNamespace(page_content="lesson", metadata={})],
-    )
-    monkeypatch.setattr(ingestion_service, "recursive_chunker", lambda docs, *args, **kwargs: docs)
 
     ingestion_service.process_document(db, record.id)
 

@@ -9,7 +9,7 @@ from app.config import settings
 from app.core.database import get_session_local
 from app.services import document_service
 from app.services.embedding.gemini_embedding import GeminiEmbedding
-from app.services.ingestion.chunker import build_chunk_context, markdown_chunker, recursive_chunker
+from app.services.ingestion.chunker import build_chunk_context, chunk_document
 from app.services.ingestion.cleaner import clean_marker_markdown
 from app.services.ingestion.syllabus_parser import (
     SyllabusFormatError,
@@ -79,8 +79,13 @@ def process_document(db: Session, document_id: uuid.UUID | str, force: bool = Fa
         )
 
         metadata = document_service.build_qdrant_payload(record)
-        chunks = markdown_chunker(markdown, metadata=metadata)
-        chunks = recursive_chunker(chunks)
+        chunks, plan = chunk_document(
+            markdown,
+            metadata=metadata,
+            outline=parsed.get("metadata", {}).get("outline"),
+            strategy="legacy" if roadmap is not None else settings.chunking_strategy,
+        )
+        logger.info("Chunked document %s into %d chunks (%s)", record.id, len(chunks), plan.reason)
         if not chunks:
             raise ValueError("Document did not produce any searchable chunks.")
 
