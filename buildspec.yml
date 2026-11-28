@@ -5,6 +5,9 @@ phases:
     commands:
       - echo "Logging in to ECR..."
       - aws ecr get-login-password --region $AWS_DEFAULT_REGION | docker login --username AWS --password-stdin $ECR_REPO_URI
+      # Docker Hub rate-limits anonymous pulls from CodeBuild; take the base image from the ECR Public mirror instead
+      - docker pull public.ecr.aws/docker/library/python:3.12-slim-bookworm
+      - docker tag public.ecr.aws/docker/library/python:3.12-slim-bookworm python:3.12-slim-bookworm
       - echo "Build image $ECR_REPO_URI:$IMAGE_TAG from $(pwd)"
   build:
     commands:
