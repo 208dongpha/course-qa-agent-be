@@ -51,6 +51,7 @@ class ConfirmAnswerTicket(BaseModel):
     model_config = ConfigDict(extra="forbid")
     confirmed: StrictBool
     details: str | None = Field(default=None, max_length=10000)
+    category: str | None = Field(default=None, max_length=100)
 
     @field_validator("confirmed")
     @classmethod
@@ -62,20 +63,31 @@ class ConfirmAnswerTicket(BaseModel):
 
 @router.post("/messages/{message_id}/ticket", response_model=TicketRead, status_code=201)
 def confirm_answer_ticket(
-    message_id: uuid.UUID, payload: ConfirmAnswerTicket, response: Response,
-    current_user: User = Depends(get_current_user), db: Session = Depends(get_db),
+    message_id: uuid.UUID,
+    payload: ConfirmAnswerTicket,
+    response: Response,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
 ) -> Ticket:
     from app.services.answer_feedback_service import create_answer_ticket
 
-    ticket, created = create_answer_ticket(db, current_user, message_id, (payload.details or "").strip() or None)
+    ticket, created = create_answer_ticket(
+        db,
+        current_user,
+        message_id,
+        (payload.details or "").strip() or None,
+        category=payload.category,
+    )
     response.status_code = 201 if created else 200
     return ticket
 
 
 @router.put("/messages/{message_id}/feedback", response_model=AnswerFeedback)
 def update_answer_feedback(
-    message_id: uuid.UUID, payload: AnswerFeedback,
-    current_user: User = Depends(get_current_user), db: Session = Depends(get_db),
+    message_id: uuid.UUID,
+    payload: AnswerFeedback,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
 ) -> AnswerFeedback:
     from app.services.answer_feedback_service import owned_answer
 

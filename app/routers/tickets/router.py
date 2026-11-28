@@ -132,6 +132,7 @@ def create_ticket(
         original_question=payload.original_question,
         agent_answer=payload.agent_answer,
         details=payload.details,
+        category=payload.category,
     )
     if ticket is None:
         raise HTTPException(status_code=403, detail="You are not an active member of this class.")
