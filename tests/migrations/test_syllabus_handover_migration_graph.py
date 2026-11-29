@@ -27,7 +27,8 @@ CLASS_SKILL_STARRED_REVISION = "0058_class_skill_is_starred"
 CONTENT_GAP_DIGEST_REVISION = "0059_content_gap_digest"
 QUIZ_DIFFICULTY_REVISION = "0060_analyze_difficulty"
 GEMINI_COOLDOWN_REVISION = "0060_gemini_key_model_cooldown"
-HEAD_REVISION = "0061_merge_quiz_gemini"
+QUIZ_GEMINI_MERGE_REVISION = "0061_merge_quiz_gemini"
+HEAD_REVISION = "0062_ticket_category"
 
 BASELINE_DDL = (
     'CREATE TABLE "user" (id CHAR(32) PRIMARY KEY)',
@@ -316,8 +317,13 @@ def test_graph_is_a_single_merge_head():
 
     assert script.get_heads() == [HEAD_REVISION]
     head = script.get_revision(HEAD_REVISION)
-    assert set(head.down_revision) == {QUIZ_DIFFICULTY_REVISION, GEMINI_COOLDOWN_REVISION}
-    for parent in head.down_revision:
+    assert head.down_revision == QUIZ_GEMINI_MERGE_REVISION
+    quiz_gemini_merge = script.get_revision(QUIZ_GEMINI_MERGE_REVISION)
+    assert set(quiz_gemini_merge.down_revision) == {
+        QUIZ_DIFFICULTY_REVISION,
+        GEMINI_COOLDOWN_REVISION,
+    }
+    for parent in quiz_gemini_merge.down_revision:
         assert script.get_revision(parent).down_revision == CONTENT_GAP_DIGEST_REVISION
     assert script.get_revision(CONTENT_GAP_DIGEST_REVISION).down_revision == CLASS_SKILL_STARRED_REVISION
     class_skill_starred = script.get_revision(CLASS_SKILL_STARRED_REVISION)
