@@ -156,6 +156,7 @@ def create_student_ticket(
     details: str | None = None,
     citations: list[dict[str, Any]] | None = None,
     source_message_id: uuid.UUID | None = None,
+    category: str | None = None,
 ) -> Ticket | None:
     """Create a ticket for an active student and class, preserving supplied snapshots."""
 
@@ -187,6 +188,7 @@ def create_student_ticket(
         citations=citations or [],
         source_message_id=source_message_id,
         owner_trainer_id=clazz.trainer_id,
+        category=category,
     )
     db.add(ticket)
     db.flush()
@@ -412,6 +414,7 @@ def _build_inbox_item(row) -> TicketInboxItem:
         original_question=ticket.original_question,
         status=ticket.status,
         created_at=ticket.created_at,
+        category=ticket.category,
         agent_answer=ticket.agent_answer,
         citations=ticket.citations,
         source_message_id=ticket.source_message_id,

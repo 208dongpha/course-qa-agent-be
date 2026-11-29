@@ -11,7 +11,6 @@ Usage:
 
 import argparse
 import logging
-import uuid
 
 from app.config import settings
 from app.core.database import get_session_local, init_engine
