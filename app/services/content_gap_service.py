@@ -16,6 +16,8 @@ from sqlalchemy.orm import Session
 from app.models.category import ClassCategory
 from app.models.chat import ChatMessage, ChatSession, ChatWebConsent
 from app.models.course import Class, Enrollment
+from app.models.document import SyllabusUnit
+from app.models.ticket import Ticket
 from app.schemas.content_gap import (
     ContentGapDashboardResponse,
     ContentGapQuestion,
@@ -25,6 +27,7 @@ from app.schemas.content_gap import (
     QuestionPattern,
     StudentWeaknessProfile,
 )
+from app.services import content_gap_synthesis
 from app.services.chat_consent_index import ConsentIndex, build_consent_index
 from app.services.llm.provider import get_llm_model
 
@@ -32,6 +35,7 @@ logger = logging.getLogger(__name__)
 
 # In-memory cache for dashboard responses: class_id -> (cached_at, response)
 _DASHBOARD_CACHE: dict[uuid.UUID, tuple[datetime, ContentGapDashboardResponse]] = {}
+_DASHBOARD_CACHE_FINGERPRINTS: dict[uuid.UUID, tuple[Any, ...]] = {}
 CACHE_TTL_SECONDS = 1800  # 30 minutes
 
 # Strict-chat refusal text; the dashboard must not count it as a material answer.
@@ -313,7 +317,7 @@ Synthesize these questions into 1 to 4 distinct recurring learning themes (Quest
 For each theme, provide:
 - "pattern": A concise, natural summary title in Vietnamese describing what students are struggling with or asking.
 - "pedagogical_category": Exactly one of ["In-Scope Comparison", "Practical Implementation", "Troubleshooting & Edge Cases", "Foundational Concepts"].
-- "scope_type": Either "core_curriculum" (concepts standardly expected in the course syllabus for {category_name}) OR "enrichment" (extracurricular curiosity, advanced 3D graphics libraries like Vulkan, third-party frameworks, or external language comparisons like Python, Java, Rust, or other languages not required by core syllabus).
+- "scope_type": Either "core_curriculum" (concepts standardly expected in the course syllabus for {category_name}) OR "enrichment" (extracurricular curiosity, optional advanced topics, or external technologies clearly outside the core syllabus of {category_name}).
 - "sample_question": The most representative question from the input list.
 - "suggested_action": A concrete, practical recommendation for the instructor.
   * If scope_type is "core_curriculum": specify what to add to "tài liệu bài giảng" or "tài liệu lab" (e.g. diagrams, step-by-step code examples).
@@ -400,9 +404,8 @@ Return ONLY a valid JSON object matching this schema:
             raw_scope = str(p_data.get("scope_type", "")).lower()
             sample_text = f"{pat_name} {sample_q}".lower()
             enrichment_keywords = [
-                "vulkan", "opengl", "directx", "unreal", "game engine", "thư viện đồ họa",
-                "ngôn ngữ khác", "ngôn ngữ lập trình khác", "ngoài đề cương", "ngoài giáo trình",
-                "python", "java", "c#", "rust", "golang", "external language",
+                "ngoài đề cương", "ngoài giáo trình", "beyond syllabus", "extracurricular",
+                "optional reading", "mở rộng ngoài khóa",
             ]
             is_enrichment = raw_scope == "enrichment" or any(kw in sample_text for kw in enrichment_keywords)
             scope_type = "enrichment" if is_enrichment else "core_curriculum"
@@ -573,9 +576,8 @@ def _synthesize_topic_pedagogy_fallback(
             sample_q = min(q_list, key=lambda s: len(s) if len(s) > 10 else 999)
             text_to_check = f"{b_data['pattern']} {sample_q}".lower()
             enrichment_keywords = [
-                "vulkan", "opengl", "directx", "unreal", "game engine", "thư viện đồ họa",
-                "ngôn ngữ khác", "ngôn ngữ lập trình khác", "ngoài đề cương", "ngoài giáo trình",
-                "python", "java", "c#", "rust", "golang", "external language",
+                "ngoài đề cương", "ngoài giáo trình", "beyond syllabus", "extracurricular",
+                "optional reading", "mở rộng ngoài khóa",
             ]
             is_enrichment = any(kw in text_to_check for kw in enrichment_keywords)
             scope_type = "enrichment" if is_enrichment else "core_curriculum"
@@ -672,15 +674,8 @@ def _synthesize_topic_pedagogy(
             ),
         )
 
-    # 1. Dynamic AI synthesis (Detailed, course-specific insights, zero hardcoding)
-    ai_result = _synthesize_topic_pedagogy_ai(category_name, questions)
-    if ai_result is not None:
-        return ai_result
-
-    # 2. Resilient fallback using chat-time tags / signals (Zero extra requests)
-    return _synthesize_topic_pedagogy_fallback(category_name, questions)
-
-    # 3. Universal linguistic fallback (zero domain-specific hardcoded keywords)
+    # Use deterministic 0ms synthesis for legacy topic profiles; the active
+    # Content Gap dashboard uses the single batched AI call in content_gap_synthesis.
     return _synthesize_topic_pedagogy_fallback(category_name, questions)
 
 
@@ -1012,6 +1007,38 @@ def _get_illustrative_preview(
     )
 
 
+def _dashboard_fingerprint(db: Session, class_id: uuid.UUID, since: datetime) -> tuple[Any, ...]:
+    """Cheap DB snapshot fingerprint so new chats or ticket state changes bust cache immediately."""
+
+    chat_count, latest_chat = (
+        db.query(func.count(ChatMessage.id), func.max(ChatMessage.created_at))
+        .join(ChatSession, ChatMessage.session_id == ChatSession.id)
+        .filter(ChatSession.class_id == class_id, ChatMessage.created_at >= since)
+        .one()
+    )
+    active_tickets = (
+        db.query(Ticket.id, Ticket.status, Ticket.category)
+        .filter(
+            Ticket.class_id == class_id,
+            Ticket.status.notin_(("RESOLVED", "EXPIRED")),
+        )
+        .order_by(Ticket.id.asc())
+        .all()
+    )
+    unit_count = (
+        db.query(func.count(SyllabusUnit.id))
+        .filter(SyllabusUnit.class_id == class_id)
+        .scalar()
+        or 0
+    )
+    return (
+        int(chat_count or 0),
+        latest_chat.isoformat() if latest_chat else None,
+        tuple((str(tid), status, cat) for tid, status, cat in active_tickets),
+        int(unit_count),
+    )
+
+
 def compute_content_gap_dashboard(
     db: Session,
     class_id: uuid.UUID,
@@ -1019,11 +1046,14 @@ def compute_content_gap_dashboard(
 ) -> ContentGapDashboardResponse:
     """Compute deduplicated content gap dashboard with questions grouped by reason (AI-91)."""
     now = datetime.now(UTC)
+    thirty_days_ago = now - timedelta(days=30)
+    fingerprint = _dashboard_fingerprint(db, class_id, thirty_days_ago)
 
-    # Check in-memory cache
+    # Check in-memory cache (auto-invalidates when chats, active tickets, or syllabus change)
     if not force_refresh and class_id in _DASHBOARD_CACHE:
         cached_at, cached_resp = _DASHBOARD_CACHE[class_id]
-        if (now - cached_at).total_seconds() < CACHE_TTL_SECONDS:
+        cached_fp = _DASHBOARD_CACHE_FINGERPRINTS.get(class_id)
+        if cached_fp == fingerprint and (now - cached_at).total_seconds() < CACHE_TTL_SECONDS:
             return cached_resp
 
     # 1. Enrolled student count
@@ -1056,7 +1086,6 @@ def compute_content_gap_dashboard(
         ]
 
     # 3. Fetch past 30 days of chat messages for this class
-    thirty_days_ago = now - timedelta(days=30)
     chat_rows = (
         db.query(ChatMessage, ChatSession)
         .join(ChatSession, ChatMessage.session_id == ChatSession.id)
@@ -1068,10 +1097,22 @@ def compute_content_gap_dashboard(
         .all()
     )
 
-    # If there are insufficient real chat messages, return illustrative data
+    # If there are no real chat messages yet, still synthesize real tickets & syllabus units
     if len(chat_rows) == 0:
+        unit_metrics, synthesized_issues, has_real_data = (
+            content_gap_synthesis.build_unit_metrics_and_issues(
+                db,
+                class_id=class_id,
+                course_name=cls_name,
+                chat_turns=[],
+            )
+        )
         response = _get_illustrative_preview(class_id, categories, enrolled_count)
+        response.unit_metrics = unit_metrics
+        response.issues = synthesized_issues
+        response.has_real_data = has_real_data
         _DASHBOARD_CACHE[class_id] = (now, response)
+        _DASHBOARD_CACHE_FINGERPRINTS[class_id] = fingerprint
         return response
 
     # 4. Pair USER prompt with ASSISTANT reply
@@ -1118,6 +1159,7 @@ def compute_content_gap_dashboard(
     for consent in consent_rows:
         consents_by_session.setdefault(consent.session_id, []).append(consent)
 
+    all_turns: list[dict[str, Any]] = []
     for sess_id, msgs in sessions.items():
         owner_id = session_users[sess_id]
         consent_index = build_consent_index(
@@ -1128,6 +1170,7 @@ def compute_content_gap_dashboard(
             consent_index,
             owner_id=owner_id,
         ):
+            all_turns.append(turn)
             user_id = turn["user_id"]
             answered_at = turn["answered_at"]
             date_str = answered_at.strftime("%Y-%m-%d") if answered_at else ""
@@ -1241,6 +1284,15 @@ def compute_content_gap_dashboard(
     cov_rate = round((total_mat / tot_all) * 100, 1) if tot_all > 0 else 100.0
     crit_count = sum(1 for t in topic_reports if t.status == "critical")
 
+    unit_metrics, synthesized_issues, has_real_data = (
+        content_gap_synthesis.build_unit_metrics_and_issues(
+            db,
+            class_id=class_id,
+            course_name=cls_name,
+            chat_turns=all_turns,
+        )
+    )
+
     response = ContentGapDashboardResponse(
         class_id=class_id,
         total_web_fallbacks=total_web,
@@ -1249,13 +1301,18 @@ def compute_content_gap_dashboard(
         critical_topics_count=crit_count,
         total_students_enrolled=effective_enrolled,
         topics=topic_reports,
+        unit_metrics=unit_metrics,
+        issues=synthesized_issues,
+        has_real_data=has_real_data,
         last_updated_at=now,
     )
 
     _DASHBOARD_CACHE[class_id] = (now, response)
+    _DASHBOARD_CACHE_FINGERPRINTS[class_id] = fingerprint
     return response
 
 
 def clear_dashboard_cache(class_id: uuid.UUID) -> None:
     """Invalidate cached dashboard data for this class."""
     _DASHBOARD_CACHE.pop(class_id, None)
+    _DASHBOARD_CACHE_FINGERPRINTS.pop(class_id, None)
