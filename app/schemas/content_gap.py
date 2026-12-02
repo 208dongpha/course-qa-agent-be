@@ -120,6 +120,15 @@ class ContentGapUnitMetric(BaseModel):
     total_queries: int = Field(default=0, description="Total queries attributed to this unit")
 
 
+class GapTicketRef(BaseModel):
+    """Lightweight reference to an active ticket grouped inside a consolidated gap topic."""
+
+    id: str = Field(..., description="Ticket UUID")
+    question: str = Field(..., description="Student ticket question")
+    student_name: str = Field(default="Student", description="Student display name")
+    status: str = Field(default="OPEN", description="Current ticket status")
+
+
 class SynthesizedGapIssue(BaseModel):
     """A distilled, English-normalized content gap issue from active tickets or web fallbacks."""
 
@@ -132,6 +141,10 @@ class SynthesizedGapIssue(BaseModel):
     )
     sample_question: str | None = Field(
         default=None, description="Representative raw student inquiry for reference"
+    )
+    sample_questions: list[str] = Field(
+        default_factory=list,
+        description="Up to 6 unique representative student inquiries consolidated in this topic",
     )
     unit_number: int | None = Field(default=None, description="Matched syllabus unit number, if any")
     unit_label: str = Field(..., description="Short unit badge label (e.g. 'Unit 2' or 'General')")
@@ -151,11 +164,19 @@ class SynthesizedGapIssue(BaseModel):
     proposed_resolution: str = Field(
         ..., description="Concrete, tailored actionable English recommendation for the instructor"
     )
+    resolution_steps: list[str] = Field(
+        default_factory=list,
+        description="Structured per-angle action bullets covering each distinct need in a consolidated topic",
+    )
     ticket_count: int = Field(default=0, description="Count of active tickets clustered in this issue")
     web_query_count: int = Field(default=0, description="Count of web-fallback queries in this issue")
     student_count: int = Field(default=1, description="Distinct students represented in this issue")
     ticket_ids: list[str] = Field(
         default_factory=list, description="Active ticket UUIDs belonging to this cluster"
+    )
+    ticket_items: list[GapTicketRef] = Field(
+        default_factory=list,
+        description="Detailed active tickets grouped inside this consolidated topic for drill-down",
     )
 
 
@@ -163,6 +184,7 @@ class ContentGapDashboardResponse(BaseModel):
     """Complete dashboard response for Content Gap Overview and Modal dialog."""
 
     class_id: uuid.UUID = Field(..., description="Target class UUID")
+    window_days: int = Field(default=30, description="Lookback window in days (e.g. 7, 30, 90)")
     total_web_fallbacks: int = Field(default=0, description="Total queries answered via external web search")
     total_material_answers: int = Field(default=0, description="Total queries answered from class documents")
     overall_coverage_rate: float = Field(default=100.0, description="Percentage answered from materials")

@@ -350,3 +350,76 @@ def test_response_has_no_removed_blocks(
     }
     assert "by_topic" not in body["answer_quality"]
     assert analytics_service.ALLOWED_DAYS == (7, 30, 90)
+
+
+def test_refusal_prompts_not_counted_as_answers_and_students_filtered_by_enrollment_and_window(
+    client: TestClient, db_session: Session, class_id: uuid.UUID
+) -> None:
+    """Refusal/web-consent prompts are excluded from answers & quality; distinct_students counts active enrolled students in window."""
+    student = _seeded_student(db_session)
+    trainer = db_session.query(User).filter(User.email == TRAINER_EMAIL).first()
+    assert trainer is not None
+
+    now = datetime.now(UTC)
+
+    # 1. Student asks a question -> AI refuses (excluded_from_context=True) -> student clicks NO web search
+    #    Expected: 1 Question, 0 Answers, 0 in answer_quality!
+    student_sess = _session_for(db_session, class_id, student.id)
+    u1 = ChatMessage(session_id=student_sess.id, role="USER", content="Out of slides q1", created_at=now)
+    db_session.add(u1)
+    db_session.flush()
+    db_session.add(
+        ChatMessage(
+            session_id=student_sess.id,
+            role="ASSISTANT",
+            content="I could not find enough evidence in this class's materials to answer that.",
+            parent_message_id=u1.id,
+            excluded_from_context=True,
+            created_at=now,
+        )
+    )
+
+    # 2. Student asks a second question -> AI refuses -> student clicks YES web search -> 1 real web answer
+    #    Expected: +1 Question, +1 Answer (NOT +2!), +1 web_fallback_answers
+    u2 = ChatMessage(session_id=student_sess.id, role="USER", content="Out of slides q2", created_at=now)
+    db_session.add(u2)
+    db_session.flush()
+    refusal = ChatMessage(
+        session_id=student_sess.id,
+        role="ASSISTANT",
+        content="I could not find enough evidence in this class's materials to answer that.",
+        parent_message_id=u2.id,
+        excluded_from_context=True,
+        created_at=now,
+    )
+    db_session.add(refusal)
+    db_session.flush()
+    db_session.add(
+        ChatMessage(
+            session_id=student_sess.id,
+            role="ASSISTANT",
+            content="Real web answer",
+            parent_message_id=refusal.id,
+            used_web_search=True,
+            excluded_from_context=False,
+            created_at=now,
+        )
+    )
+
+    # 3. Trainer sends a test chat -> should NOT inflate distinct_students above enrolled_students
+    trainer_sess = _session_for(db_session, class_id, trainer.id)
+    _seed_turn(db_session, trainer_sess, "Trainer test message", created_at=now)
+
+    body = client.get(_url(class_id, 7), headers=_trainer_headers(client)).json()
+    totals = body["totals"]
+    quality = body["answer_quality"]
+
+    # 3 USER questions (2 student + 1 trainer), 2 real ASSISTANT answers (1 web + 1 trainer; 2 refusals excluded!)
+    assert totals["questions"] == 3
+    assert totals["answers"] == 2
+    assert totals["web_fallback_answers"] == 1
+    assert totals["distinct_students"] <= totals["enrolled_students"]
+    assert totals["distinct_students"] == 1
+    # Refusals do not inflate no_feedback (only the 2 real answers count)
+    assert quality["helpful"] + quality["not_helpful"] + quality["no_feedback"] == 2
+

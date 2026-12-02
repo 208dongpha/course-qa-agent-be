@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from datetime import UTC, date, datetime, time, timedelta
 
-from sqlalchemy import case, func, select
+from sqlalchemy import and_, case, func, not_, select
 from sqlalchemy.orm import Session
 
 from app.models.chat import ChatMessage, ChatSession
@@ -24,6 +24,16 @@ from app.schemas.analytics import (
 )
 
 ALLOWED_DAYS = (7, 30, 90)
+_NO_EVIDENCE_PREFIX = "I could not find enough evidence in this class's materials"
+
+
+def _is_real_answer():
+    """SQL predicate matching genuine ASSISTANT answers (excluding refusal / web-consent prompts)."""
+    return and_(
+        ChatMessage.role == "ASSISTANT",
+        ChatMessage.excluded_from_context.is_(False),
+        not_(ChatMessage.content.startswith(_NO_EVIDENCE_PREFIX)),
+    )
 
 
 # ============================================================================
@@ -70,14 +80,15 @@ def _aggregate_totals(db: Session, clazz: Class, session_ids, since: datetime) -
     ``case(...)`` is used instead of ``func.count().filter(...)`` because the
     test suite runs on SQLite, which does not support the FILTER clause.
     """
+    real_answer = _is_real_answer()
     row = db.execute(
         select(
             func.sum(case((ChatMessage.role == "USER", 1), else_=0)),
-            func.sum(case((ChatMessage.role == "ASSISTANT", 1), else_=0)),
+            func.sum(case((real_answer, 1), else_=0)),
             func.sum(
                 case(
                     (
-                        (ChatMessage.role == "ASSISTANT") & (ChatMessage.used_web_search.is_(True)),
+                        and_(real_answer, ChatMessage.used_web_search.is_(True)),
                         1,
                     ),
                     else_=0,
@@ -89,10 +100,24 @@ def _aggregate_totals(db: Session, clazz: Class, session_ids, since: datetime) -
         )
     ).one()
 
+    # Count only ACTIVE enrolled students who actually asked at least one question
+    # inside the selected time window (never teachers/admins or out-of-window chats).
     distinct_students = (
         db.scalar(
-            select(func.count(func.distinct(ChatSession.user_id))).where(
-                ChatSession.class_id == clazz.id
+            select(func.count(func.distinct(ChatSession.user_id)))
+            .join(ChatMessage, ChatMessage.session_id == ChatSession.id)
+            .join(
+                Enrollment,
+                and_(
+                    Enrollment.class_id == clazz.id,
+                    Enrollment.student_id == ChatSession.user_id,
+                    Enrollment.status == "ACTIVE",
+                ),
+            )
+            .where(
+                ChatSession.class_id == clazz.id,
+                ChatMessage.role == "USER",
+                ChatMessage.created_at >= since,
             )
         )
         or 0
@@ -130,11 +155,12 @@ def _aggregate_questions_over_time(
     ``func.date()`` returns a ``date`` on PostgreSQL but a ``str`` on SQLite,
     so the key is normalised with ``str()`` before it is used as a dict key.
     """
+    real_answer = _is_real_answer()
     rows = db.execute(
         select(
             func.date(ChatMessage.created_at).label("d"),
             func.sum(case((ChatMessage.role == "USER", 1), else_=0)),
-            func.sum(case((ChatMessage.role == "ASSISTANT", 1), else_=0)),
+            func.sum(case((real_answer, 1), else_=0)),
         )
         .where(
             ChatMessage.session_id.in_(session_ids),
@@ -164,10 +190,10 @@ def _aggregate_questions_over_time(
 
 
 def _aggregate_answer_quality(db: Session, session_ids, since: datetime) -> AnswerQuality:
-    """Like/dislike distribution over the ASSISTANT messages in the window.
+    """Like/dislike distribution over genuine ASSISTANT answers in the window.
 
-    Feedback lives on the answer, so this is a single conditional-sum query —
-    no message graph and no parent walk are needed.
+    Excludes refusal / web-consent prompts (``excluded_from_context = True``) so
+    unanswered no-evidence messages do not inflate ``no_feedback``.
     """
     row = db.execute(
         select(
@@ -176,7 +202,7 @@ def _aggregate_answer_quality(db: Session, session_ids, since: datetime) -> Answ
             func.sum(case((ChatMessage.feedback.is_(None), 1), else_=0)),
         ).where(
             ChatMessage.session_id.in_(session_ids),
-            ChatMessage.role == "ASSISTANT",
+            _is_real_answer(),
             ChatMessage.created_at >= since,
         )
     ).one()

@@ -18,10 +18,12 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import re
 import sys
 import uuid
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import Any, Literal
 
 from langchain_core.messages import HumanMessage, SystemMessage
@@ -30,7 +32,7 @@ from sqlalchemy.orm import Session
 from app.models.document import Document, SyllabusDraftUnit, SyllabusUnit
 from app.models.ticket import Ticket
 from app.models.user import User
-from app.schemas.content_gap import ContentGapUnitMetric, SynthesizedGapIssue
+from app.schemas.content_gap import ContentGapUnitMetric, GapTicketRef, SynthesizedGapIssue
 from app.services.document_service import STATUS_INDEXED
 from app.services.llm import gateway
 from app.services.llm.provider import get_llm_model
@@ -252,6 +254,190 @@ class WebTurnRecord:
     question: str
     document_ids: tuple[str, ...]
     unit_hint: UnitDescriptor | None
+    answered_at: datetime | None = None
+
+
+@dataclass(frozen=True)
+class WebGapThresholds:
+    """Dual-trigger thresholds for surfacing a web-only topic as an action item.
+
+    Branch 1 (class-wide): scales with enrolled class size (dedup searches & distinct students).
+    Branch 2 (individual deep struggle): fixed high-volume threshold with anti-spam guard
+    (requires multiple distinct questions or multiple distinct days), capped at Low priority.
+    """
+
+    enrolled_students: int
+    min_searches: int
+    min_students: int
+    medium_searches: int
+    medium_students: int
+    high_searches: int
+    high_students: int
+    individual_min_searches: int = 8
+    individual_min_unique_questions: int = 4
+    individual_min_active_days: int = 3
+
+
+@dataclass(frozen=True)
+class WebTopicStats:
+    """Aggregated telemetry statistics for a consolidated web-search topic."""
+
+    raw_count: int
+    dedup_count: int
+    student_count: int
+    unique_questions: int
+    active_days: int
+
+
+def compute_web_gap_thresholds(enrolled_students: int = 0) -> WebGapThresholds:
+    """Scale multi-student web-search gap thresholds dynamically by enrolled class size.
+
+    Branch 1 (multi-student): small classes enforce a noise-resistant floor
+    (>=5 deduplicated student-day searches AND >=3 distinct students); larger
+    cohorts scale proportionally (15% deduplicated searches & 10% distinct students).
+    Branch 2 (high-volume individual): fixed >=8 searches with >=4 distinct
+    questions OR >=3 distinct days (anti-spam), capped at Low priority.
+    """
+
+    enrolled = max(0, int(enrolled_students or 0))
+    min_searches = max(5, math.ceil(0.15 * enrolled))
+    min_students = max(3, math.ceil(0.10 * enrolled))
+    medium_searches = max(8, math.ceil(0.25 * enrolled))
+    medium_students = max(5, math.ceil(0.15 * enrolled))
+    high_searches = max(12, math.ceil(0.35 * enrolled))
+    high_students = max(8, math.ceil(0.25 * enrolled))
+    return WebGapThresholds(
+        enrolled_students=enrolled,
+        min_searches=min_searches,
+        min_students=min_students,
+        medium_searches=medium_searches,
+        medium_students=medium_students,
+        high_searches=high_searches,
+        high_students=high_students,
+    )
+
+
+def _compute_web_topic_stats(turns: list[WebTurnRecord]) -> WebTopicStats:
+    """Compute raw, deduplicated student-day, distinct student, unique question, and day counts."""
+
+    dedup_keys: set[tuple[str, str]] = set()
+    distinct_students: set[str] = set()
+    unique_questions: set[str] = set()
+    active_days: set[str] = set()
+    for turn in turns:
+        user_key = (turn.user_id or "").strip() or f"anon:{turn.id}"
+        date_key = (
+            turn.answered_at.strftime("%Y-%m-%d")
+            if turn.answered_at is not None
+            else turn.id
+        )
+        dedup_keys.add((user_key, date_key))
+        distinct_students.add(user_key)
+        norm_q = re.sub(r"\s+", " ", (turn.question or "").strip().lower())
+        if norm_q:
+            unique_questions.add(norm_q)
+        if turn.answered_at is not None:
+            active_days.add(date_key)
+    return WebTopicStats(
+        raw_count=len(turns),
+        dedup_count=len(dedup_keys),
+        student_count=len(distinct_students),
+        unique_questions=len(unique_questions),
+        active_days=len(active_days),
+    )
+
+
+def _dedup_web_turn_metrics(turns: list[WebTurnRecord]) -> tuple[int, int]:
+    """Return (deduplicated_student_day_count, distinct_student_count)."""
+
+    stats = _compute_web_topic_stats(turns)
+    return stats.dedup_count, stats.student_count
+
+
+def _evaluate_web_gap_priority(
+    stats: WebTopicStats,
+    thresholds: WebGapThresholds,
+) -> tuple[PriorityLevel, str, int] | None:
+    """Return (priority, priority_reason, display_web_count) if a web topic qualifies.
+
+    Supports two triggers:
+    - Branch 1 (Multi-student class-scaled): dedup_count >= min_searches AND student_count >= min_students.
+    - Branch 2 (High-volume persistent individual): raw_count >= 8 AND (unique_questions >= 4 OR active_days >= 3),
+      capped at Low priority so single-student struggles never outrank class-wide gaps.
+    """
+
+    # Branch 1: Multi-student recurring curriculum gap (scales with class size)
+    if stats.dedup_count >= thresholds.min_searches and stats.student_count >= thresholds.min_students:
+        cohort_note = (
+            f"class size {thresholds.enrolled_students}"
+            if thresholds.enrolled_students > 0
+            else "minimum cohort floor"
+        )
+        if stats.dedup_count >= thresholds.high_searches or stats.student_count >= thresholds.high_students:
+            priority: PriorityLevel = "High"
+            level_label = "High recurring web search gap"
+        elif stats.dedup_count >= thresholds.medium_searches or stats.student_count >= thresholds.medium_students:
+            priority = "Medium"
+            level_label = "Moderate recurring web search gap"
+        else:
+            priority = "Low"
+            level_label = "Recurring web search gap"
+
+        reason = (
+            f"{level_label}: {stats.dedup_count} deduplicated searches across "
+            f"{stats.student_count} distinct students "
+            f"(Threshold: ≥{thresholds.min_searches} searches & ≥{thresholds.min_students} students for {cohort_note})."
+        )
+        return priority, reason, stats.dedup_count
+
+    # Branch 2: High-volume persistent individual / small-subset struggle (anti-spam guarded)
+    if stats.raw_count >= thresholds.individual_min_searches and (
+        stats.unique_questions >= thresholds.individual_min_unique_questions
+        or stats.active_days >= thresholds.individual_min_active_days
+    ):
+        student_label = (
+            "1 student"
+            if stats.student_count == 1
+            else f"{stats.student_count} students"
+        )
+        day_clause = (
+            f" across {stats.active_days} days"
+            if stats.active_days > 1
+            else ""
+        )
+        reason = (
+            f"High-volume persistent web search gap from {student_label}: "
+            f"{stats.raw_count} searches ({stats.unique_questions} distinct "
+            f"question{'s' if stats.unique_questions != 1 else ''}{day_clause}). "
+            f"Early signal — monitor or add FAQ/worked example "
+            f"(Individual threshold: ≥{thresholds.individual_min_searches} searches with "
+            f"≥{thresholds.individual_min_unique_questions} distinct questions or "
+            f"≥{thresholds.individual_min_active_days} active days)."
+        )
+        return "Low", reason, stats.raw_count
+
+    return None
+
+
+_GENERIC_TOPIC_TOKENS = {"unit", "module", "chapter", "week", "chương", "tuần", "bài", "phần"}
+
+
+def _tokens_match_topic(tokens_a: set[str], tokens_b: set[str]) -> bool:
+    """Return True when two inquiries share enough domain vocabulary to belong to one topic."""
+
+    clean_a = {t for t in tokens_a if t not in _GENERIC_TOPIC_TOKENS and not t.isdigit()}
+    clean_b = {t for t in tokens_b if t not in _GENERIC_TOPIC_TOKENS and not t.isdigit()}
+    if not clean_a or not clean_b:
+        return False
+    shared = clean_a & clean_b
+    if len(shared) >= 2:
+        return True
+    if len(shared) == 1:
+        tok = next(iter(shared))
+        union_size = len(clean_a | clean_b)
+        if len(tok) >= 4 and union_size > 0 and (1 / union_size) >= 0.25:
+            return True
+    return False
 
 
 def is_trivial_inquiry(text: str | None) -> bool:
@@ -368,6 +554,81 @@ def load_class_units(db: Session, class_id: uuid.UUID) -> list[UnitDescriptor]:
             ),
         )
         for u in draft_units
+    ]
+
+
+def _as_utc(value: datetime) -> datetime:
+    return value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
+
+
+def load_unit_latest_material_times(db: Session, class_id: uuid.UUID) -> dict[int, datetime]:
+    """Return latest indexed non-syllabus material timestamp per syllabus unit number."""
+
+    rows = (
+        db.query(Document.syllabus_unit_number, Document.created_at, Document.updated_at)
+        .filter(
+            Document.class_id == class_id,
+            Document.status == STATUS_INDEXED,
+            Document.is_syllabus.is_(False),
+            Document.syllabus_unit_number.isnot(None),
+        )
+        .all()
+    )
+    latest_by_unit: dict[int, datetime] = {}
+    for unit_num, created_at, updated_at in rows:
+        if unit_num is None:
+            continue
+        candidates = [ts for ts in (created_at, updated_at) if ts is not None]
+        if not candidates:
+            continue
+        doc_ts = max(_as_utc(ts) for ts in candidates)
+        prev = latest_by_unit.get(int(unit_num))
+        if prev is None or doc_ts > prev:
+            latest_by_unit[int(unit_num)] = doc_ts
+    return latest_by_unit
+
+
+def _is_addressed_by_unit_material(
+    turn: WebTurnRecord,
+    unit: UnitDescriptor | None,
+    unit_latest_material: dict[int, datetime],
+) -> bool:
+    """True when newer indexed material was uploaded to this unit AFTER the student's web search."""
+
+    if unit is None or turn.answered_at is None:
+        return False
+    latest_mat = unit_latest_material.get(unit.unit_number)
+    if latest_mat is None:
+        return False
+    return _as_utc(turn.answered_at) <= latest_mat
+
+
+def _collect_unique_questions(questions: list[str], limit: int = 6) -> list[str]:
+    seen: set[str] = set()
+    result: list[str] = []
+    for raw in questions:
+        cleaned = re.sub(r"\s+", " ", (raw or "").strip())
+        if not cleaned:
+            continue
+        norm = cleaned.lower()
+        if norm in seen:
+            continue
+        seen.add(norm)
+        result.append(cleaned)
+        if len(result) >= limit:
+            break
+    return result
+
+
+def _ticket_refs_from_group(group_tickets: list[TicketRecord]) -> list[GapTicketRef]:
+    return [
+        GapTicketRef(
+            id=tk.id,
+            question=tk.question,
+            student_name=tk.student_name,
+            status=tk.status,
+        )
+        for tk in group_tickets
     ]
 
 
@@ -618,6 +879,63 @@ def _default_proposed_resolution(
     )
 
 
+def _normalize_resolution_steps(raw: Any, fallback_summary: str) -> list[str]:
+    """Clean and deduplicate AI-generated per-angle resolution bullets (1 to 4 concise items)."""
+
+    steps: list[str] = []
+    seen: set[str] = set()
+    if isinstance(raw, list):
+        for item in raw:
+            if not isinstance(item, str):
+                continue
+            cleaned = re.sub(r"^\s*[-•*]\s*", "", item.strip())
+            cleaned = re.sub(r"\s+", " ", cleaned)
+            if len(cleaned) < 8:
+                continue
+            norm = cleaned.lower()
+            if norm in seen:
+                continue
+            seen.add(norm)
+            steps.append(cleaned)
+            if len(steps) >= 4:
+                break
+    if not steps and fallback_summary:
+        steps = [fallback_summary]
+    return steps
+
+
+def _default_resolution_steps(
+    questions: list[str],
+    unit_label: str,
+    unit_title: str | None,
+    issue_title: str,
+    fallback_category: CategoryKey,
+) -> list[str]:
+    """Build concise per-angle resolution bullets when a consolidated topic spans multiple intents."""
+
+    unit_ref = f"{unit_label} ({unit_title})" if unit_title and unit_title != unit_label else unit_label
+    topic_short = issue_title[:65].rstrip(".")
+
+    intents: list[CategoryKey] = []
+    for q in questions:
+        inferred = infer_category_from_text(q)
+        if inferred not in intents:
+            intents.append(inferred)
+
+    if len(intents) <= 1:
+        return [_default_proposed_resolution(fallback_category, unit_label, unit_title, issue_title)]
+
+    templates: dict[CategoryKey, str] = {
+        "theory": f"Concept: Clarify core definitions and rules for '{topic_short}' in {unit_ref} slides.",
+        "exercises": f"Code Example: Add a worked step-by-step code example covering '{topic_short}' to {unit_ref} lab notes.",
+        "debugging": f"Debugging: Add common error pitfalls and a troubleshooting checklist for '{topic_short}' in {unit_ref}.",
+        "materials": f"Materials: Supplement {unit_ref} notes with a visual summary section addressing '{topic_short}'.",
+        "enrichment": f"Real-world Use: Include practical use cases or optional further reading on '{topic_short}'.",
+        "others": f"Clarification: Post a concise FAQ note addressing logistics around '{topic_short}'.",
+    }
+    return [templates[intent] for intent in intents[:4] if intent in templates]
+
+
 def _invoke_synthesis_llm(db: Session | None, system_prompt: str, user_prompt: str) -> str:
     """Call Gemini via the failover gateway (falling back to direct provider if needed)."""
 
@@ -640,6 +958,11 @@ def _invoke_synthesis_llm(db: Session | None, system_prompt: str, user_prompt: s
         return raw if isinstance(raw, str) else str(raw)
 
 
+MAX_AI_TICKETS = 100
+MAX_AI_WEB_CLUSTERS = 100
+MAX_AI_MATERIAL_GROUPS = 120
+
+
 def _synthesize_issues_ai(
     db: Session | None,
     course_name: str,
@@ -648,8 +971,10 @@ def _synthesize_issues_ai(
     web_turns: list[WebTurnRecord],
     unmatched_material_turns: list[tuple[str, str]] | None = None,
     web_turn_counts: list[int] | None = None,
+    web_turn_intents: list[str] | None = None,
+    web_turn_samples: list[list[str]] | None = None,
 ) -> dict[str, Any] | None:
-    """Single batched LLM call that distills tickets & web turns into concise English gaps."""
+    """Single batched LLM call that distills tickets & pre-clustered web turns into concise English gaps."""
 
     if "pytest" in sys.modules:
         return None
@@ -658,12 +983,24 @@ def _synthesize_issues_ai(
         return None
 
     # Cap input size to stay fast and well within prompt budgets.
-    capped_tickets = tickets[:50]
-    capped_web = web_turns[:50]
+    capped_tickets = tickets[:MAX_AI_TICKETS]
+    capped_web = web_turns[:MAX_AI_WEB_CLUSTERS]
     capped_counts = (
-        web_turn_counts[:50] if web_turn_counts and len(web_turn_counts) >= len(capped_web) else [1] * len(capped_web)
+        web_turn_counts[:MAX_AI_WEB_CLUSTERS]
+        if web_turn_counts and len(web_turn_counts) >= len(capped_web)
+        else [1] * len(capped_web)
     )
-    capped_mat = unmatched_mat[:60]
+    capped_intents = (
+        web_turn_intents[:MAX_AI_WEB_CLUSTERS]
+        if web_turn_intents and len(web_turn_intents) >= len(capped_web)
+        else ["general"] * len(capped_web)
+    )
+    capped_samples = (
+        web_turn_samples[:MAX_AI_WEB_CLUSTERS]
+        if web_turn_samples and len(web_turn_samples) >= len(capped_web)
+        else [[w.question] for w in capped_web]
+    )
+    capped_mat = unmatched_mat[:MAX_AI_MATERIAL_GROUPS]
 
     if units:
         units_block = "\n".join(
@@ -686,11 +1023,14 @@ def _synthesize_issues_ai(
         f"question=\"{t.question[:300]}\""
         for idx, t in enumerate(capped_tickets)
     ]
-    web_lines = [
-        f"W{idx + 1} (x{capped_counts[idx]}) | unit_hint={w.unit_hint.unit_number if w.unit_hint else 'none'} | "
-        f"question=\"{w.question[:300]}\""
-        for idx, w in enumerate(capped_web)
-    ]
+    web_lines = []
+    for idx, w in enumerate(capped_web):
+        samples_str = " ; ".join(f'"{s[:180]}"' for s in capped_samples[idx][:3])
+        web_lines.append(
+            f"W{idx + 1} (x{capped_counts[idx]}, intent={capped_intents[idx]}) | "
+            f"unit_hint={w.unit_hint.unit_number if w.unit_hint else 'none'} | "
+            f"samples=[{samples_str}]"
+        )
     mat_lines = [
         f"M{idx + 1} | question=\"{q[:220]}\""
         for idx, (_, q) in enumerate(capped_mat)
@@ -704,32 +1044,38 @@ Course Syllabus Units:
 Active Student Tickets (open inquiries needing instructor action):
 {chr(10).join(ticket_lines) if ticket_lines else "(none)"}
 
-Web-Fallback Chat Inquiries (deduplicated; xN = number of occurrences):
+Web-Fallback Chat Pre-Clusters (grouped by unit & intent; xN = occurrences; samples show distinct student angles):
 {chr(10).join(web_lines) if web_lines else "(none)"}
 
 Course-Material Chat Inquiries needing Unit Attribution (already answered from course materials):
 {chr(10).join(mat_lines) if mat_lines else "(none)"}
 
 Your tasks:
-1. Cluster semantically duplicate/overlapping tickets into concise gap themes (ticket_clusters).
-   - IMPORTANT: Only merge two tickets if they ask about the same core topic AND share the same explicit_category (or at least one has explicit_category=none).
+1. Consolidate related student tickets AND related web-fallback pre-clusters into unified curriculum topics (`ticket_clusters`):
+   - **CONSOLIDATE BY TOPIC:** Actively merge tickets in the same syllabus unit that stem from the same broader pedagogical topic or learning objective (e.g., pointer definition/operators, dangling pointers, and nullptr segfaults -> ONE shared topic) into a SINGLE `ticket_cluster`, so the instructor can resolve the underlying gap in one update instead of fragmented rows.
+   - Only split tickets within the same topic if they have two DIFFERENT non-none `explicit_category` values.
    - EVERY ticket reference T1..T{len(capped_tickets)} MUST appear in exactly one ticket_cluster (never drop an active student ticket, because the instructor must still respond to it).
    - If a ticket asks about another programming language not taught in this course, cross-language comparisons (e.g. comparing this course's language to an external language), or extracurricular curiosity outside the syllabus:
      * Preserve explicit_category if set; otherwise set category_key="enrichment".
      * Set priority="Info".
      * Write proposed_resolution explicitly stating NO core syllabus update is needed (e.g. "Out-of-scope cross-language curiosity — no syllabus update needed; reply directly or share an optional external reading link.").
-   - Only list a web inquiry (W#) in a ticket cluster's "related_web_refs" when W# asks about the **EXACT same narrow sub-topic** as that ticket (e.g. both about pointer dereference or both about memory leaks in new/delete). Do NOT absorb distinct technical sub-topics (e.g. keep Fibonacci recursion/memoization separate from a nullptr segfault ticket!).
-2. Filter & cluster the remaining web-fallback inquiries (not listed in any ticket cluster's related_web_refs):
-   - **CRITICAL SCOPE FILTER (`ignored_web_refs`):** Any web-fallback inquiry (W#) that primarily asks about **other programming languages not in this course's syllabus** (including generic comparisons with "higher-level languages" / "other languages"), unrelated frameworks/domains (e.g. game engines/hacking/unrelated stacks), pure file-listing meta questions (e.g. "what's in the syllabus spreadsheet"), or general off-syllabus curiosity MUST be placed in `"ignored_web_refs"` and **OMITTED from `web_clusters`** — instructors must NOT be told to update course materials with another language's content!
-   - **KEEP IN `web_clusters`:** In-scope course gaps AND in-scope comparisons between concepts taught inside THIS course's syllabus (e.g. comparing two algorithms, data structures, or techniques belonging to the units above).
+   - **MERGE RELATED WEB SEARCHES INTO TICKET TOPICS (`related_web_refs`):** Attach ANY in-scope web pre-cluster (W#) — across ALL intents (definition, code example, debugging, real-world use) — that belongs to the **same broader pedagogical topic in the same syllabus unit** as a ticket cluster into that cluster's `related_web_refs`. Keep truly unrelated concepts separate.
+2. Filter & consolidate the remaining web-fallback pre-clusters (not listed in any ticket cluster's `related_web_refs`) into shared curriculum topics (`web_clusters`):
+   - **CRITICAL SCOPE FILTER (`ignored_web_refs`):** Any web-fallback pre-cluster (W#) that primarily asks about **other programming languages not in this course's syllabus** (including generic comparisons with "higher-level languages" / "other languages"), unrelated frameworks/domains (e.g. game engines/hacking/unrelated stacks), pure file-listing meta questions (e.g. "what's in the syllabus spreadsheet"), or general off-syllabus curiosity MUST be placed in `"ignored_web_refs"` and **OMITTED from `web_clusters`**.
+   - **CONSOLIDATE ACROSS ANGLES (`web_clusters`):** Merge remaining in-scope W# pre-clusters that cover the **same core syllabus concept** even if they have different intents (e.g. W1=definition + W2=code example + W3=debugging/real-world use for the same concept -> ONE shared topic), and capture every distinct angle inside `resolution_steps`!
 3. For EVERY cluster (both ticket_clusters and in-scope web_clusters):
-   - "issue_title": A sharp, distilled **English** title (6 to 14 words) summarizing the core technical or learning gap.
+   - "issue_title": A sharp, distilled **English** topic title (6 to 14 words) summarizing the unified learning/material gap.
      * ALWAYS translate and synthesize into clean English even if the student wrote in Vietnamese.
      * NEVER copy verbatim conversational student text (e.g. never write "Thầy cô cho em hỏi..." or "Can you explain...").
    - "unit_number": {unit_rule}
    - "category_key": For ticket_clusters, preserve explicit_category when not "none"; otherwise choose exactly one of ["materials", "exercises", "theory", "debugging", "enrichment", "others"].
    - "priority": One of ["High", "Medium", "Low", "Info"] based on pedagogical impact (blocking errors, core lab/exam gaps = High; conceptual/code clarification = Medium; minor administrative/edge detail = Low; beyond-syllabus curiosity = Info).
-   - "proposed_resolution": ONE concrete, specific, actionable **English** recommendation (12 to 24 words) telling the instructor exactly what to add, clarify, or update in that unit's lecture notes, lab guide, or exam/project rubric to close THIS specific gap (or noting no syllabus update is needed for out-of-scope enrichment tickets). Never output generic boilerplate.
+   - "proposed_resolution": ONE concise **English** summary line (12 to 22 words) capturing the overall update needed.
+   - "resolution_steps": An array of **1 to 4 crisp, angle-tagged English action bullets** (each 8 to 16 words) so the instructor sees EVERY distinct need inside the consolidated topic without a long wall of text:
+     * Prefix each bullet with a short angle label + colon, e.g. `"Concept: ..."`, `"Code Example: ..."`, `"Debugging: ..."`, `"Real-world Use: ..."`, `"Build / Setup: ..."`, `"Policy / FAQ: ..."`.
+     * Emit **1 bullet** if all inquiries in the cluster ask the exact same narrow thing.
+     * Emit **2 to 4 bullets** (one per distinct sub-question/angle!) whenever the cluster merges multiple tickets or web searches asking different things (e.g., if 3 pointer tickets ask about definition/`&` `*` operators, dangling pointers, and `nullptr` segfaults, write 1 crisp bullet addressing each distinct need!).
+     * Never repeat duplicate bullets and never output generic boilerplate.
 4. Return "web_unit_map": a JSON object mapping EVERY in-scope W# ref (not in ignored_web_refs) to its best unit_number ({unit_rule}).
 5. Return "material_unit_map": a JSON object mapping EVERY M# ref (M1..M{len(capped_mat)}) to its best unit_number ({unit_rule}) so material-covered questions are attributed accurately across syllabus units.
 
@@ -737,27 +1083,37 @@ Return ONLY valid JSON matching this schema:
 {{
   "ticket_clusters": [
     {{
-      "ticket_refs": ["T1"],
-      "related_web_refs": [],
+      "ticket_refs": ["T1", "T2"],
+      "related_web_refs": ["W1"],
       "issue_title": "...",
       "unit_number": 2,
-      "category_key": "exercises",
+      "category_key": "debugging",
       "priority": "High",
-      "proposed_resolution": "..."
+      "proposed_resolution": "...",
+      "resolution_steps": [
+        "Concept: ...",
+        "Debugging: ..."
+      ]
     }}
   ],
   "web_clusters": [
     {{
-      "web_refs": ["W1"],
+      "web_refs": ["W2", "W3"],
       "issue_title": "...",
       "unit_number": 2,
       "priority": "Medium",
-      "proposed_resolution": "..."
+      "proposed_resolution": "...",
+      "resolution_steps": [
+        "Concept: ...",
+        "Code Example: ...",
+        "Real-world Use: ..."
+      ]
     }}
   ],
-  "ignored_web_refs": ["W2"],
+  "ignored_web_refs": ["W4"],
   "web_unit_map": {{
-    "W1": 2
+    "W1": 2,
+    "W2": 2
   }},
   "material_unit_map": {{
     "M1": 1
@@ -829,12 +1185,15 @@ def build_unit_metrics_and_issues(
     class_id: uuid.UUID,
     course_name: str,
     chat_turns: list[dict[str, Any]],
+    enrolled_count: int = 0,
 ) -> tuple[list[ContentGapUnitMetric], list[SynthesizedGapIssue], bool]:
     """Compute real per-unit telemetry and synthesized English gap issues for a class."""
 
     units = load_class_units(db, class_id)
     units_by_num = {u.unit_number: u for u in units}
     document_units = load_document_unit_map(db, class_id)
+    unit_latest_material = load_unit_latest_material_times(db, class_id)
+    thresholds = compute_web_gap_thresholds(enrolled_count)
 
     # 1. Load active tickets (exclude RESOLVED and EXPIRED)
     ticket_rows = (
@@ -881,6 +1240,7 @@ def build_unit_metrics_and_issues(
         unit_hint = attribute_unit_deterministic(q_text, doc_ids, units, document_units)
         turn_id = str(turn.get("answer_id") or uuid.uuid4())
         if turn.get("is_web"):
+            raw_answered_at = turn.get("answered_at")
             web_records.append(
                 WebTurnRecord(
                     id=turn_id,
@@ -888,6 +1248,7 @@ def build_unit_metrics_and_issues(
                     question=q_text,
                     document_ids=doc_ids,
                     unit_hint=unit_hint,
+                    answered_at=raw_answered_at if isinstance(raw_answered_at, datetime) else None,
                 )
             )
         else:
@@ -909,9 +1270,11 @@ def build_unit_metrics_and_issues(
         or is_meta_file_inquiry(w.question)
     }
 
-    # Deduplicate identical in-scope web questions before passing to LLM so
-    # 50 unique entries can represent hundreds of real student queries.
-    dedup_web_groups: list[list[WebTurnRecord]] = []
+    # Pre-cluster in-scope web questions by (unit_hint, intent_bucket) + domain-token
+    # overlap BEFORE calling LLM so different student angles (definition vs. code example
+    # vs. debugging/real-world) remain visible to AI and can be consolidated into one
+    # unified topic with comprehensive multi-angle resolution bullets.
+    web_pre_clusters: list[dict[str, Any]] = []
     web_group_by_norm: dict[str, int] = {}
     for w in web_records:
         if w.id in ignored_web_ids:
@@ -919,16 +1282,64 @@ def build_unit_metrics_and_issues(
         norm_q = re.sub(r"\s+", " ", w.question.strip().lower())
         existing_idx = web_group_by_norm.get(norm_q)
         if existing_idx is not None:
-            dedup_web_groups[existing_idx].append(w)
-        else:
-            web_group_by_norm[norm_q] = len(dedup_web_groups)
-            dedup_web_groups.append([w])
+            web_pre_clusters[existing_idx]["turns"].append(w)
+            continue
 
-    prompt_web_reps = [grp[0] for grp in dedup_web_groups[:50]]
-    prompt_web_counts = [len(grp) for grp in dedup_web_groups[:50]]
+        unit_hint_num = w.unit_hint.unit_number if w.unit_hint else None
+        intent_key = infer_category_from_text(w.question)
+        w_tokens = set(_extract_tokens(w.question))
+        matched_idx: int | None = None
+        for idx, cluster_entry in enumerate(web_pre_clusters):
+            if (
+                cluster_entry["unit_num"] == unit_hint_num
+                and cluster_entry["intent"] == intent_key
+                and _tokens_match_topic(w_tokens, cluster_entry["tokens"])
+            ):
+                matched_idx = idx
+                break
+
+        if matched_idx is not None:
+            web_pre_clusters[matched_idx]["turns"].append(w)
+            web_pre_clusters[matched_idx]["tokens"].update(w_tokens)
+            web_group_by_norm[norm_q] = matched_idx
+        else:
+            new_idx = len(web_pre_clusters)
+            web_pre_clusters.append(
+                {
+                    "unit_num": unit_hint_num,
+                    "intent": intent_key,
+                    "tokens": set(w_tokens),
+                    "turns": [w],
+                }
+            )
+            web_group_by_norm[norm_q] = new_idx
+
+    # Prioritize highest-signal pre-clusters (most distinct students, highest
+    # occurrence count, most recent) before applying the 100-cluster AI budget.
+    # Any rare overflow beyond 100 completely disjoint topics is still preserved
+    # in unit_metrics and processed by the deterministic fallback below.
+    web_pre_clusters.sort(
+        key=lambda entry: (
+            -len({(w.user_id or "").strip() or w.id for w in entry["turns"]}),
+            -len(entry["turns"]),
+            -max(
+                (_as_utc(w.answered_at).timestamp() if w.answered_at else 0.0)
+                for w in entry["turns"]
+            ),
+        )
+    )
+    top_pre_clusters = web_pre_clusters[:MAX_AI_WEB_CLUSTERS]
+    dedup_web_groups: list[list[WebTurnRecord]] = [entry["turns"] for entry in web_pre_clusters]
+    prompt_web_reps = [entry["turns"][0] for entry in top_pre_clusters]
+    prompt_web_counts = [len(entry["turns"]) for entry in top_pre_clusters]
+    prompt_web_intents = [str(entry["intent"]) for entry in top_pre_clusters]
+    prompt_web_samples = [
+        _collect_unique_questions([w.question for w in entry["turns"]], limit=3)
+        for entry in top_pre_clusters
+    ]
 
     # Deduplicate identical unmatched material questions before sending to LLM so
-    # 60 unique entries can attribute hundreds of material-covered turns accurately.
+    # 120 unique entries can attribute hundreds of material-covered turns accurately.
     dedup_mat_groups: list[list[tuple[str, str]]] = []
     mat_group_by_norm: dict[str, int] = {}
     for turn_id, q_text in unmatched_material_turns:
@@ -940,7 +1351,8 @@ def build_unit_metrics_and_issues(
             mat_group_by_norm[norm_q] = len(dedup_mat_groups)
             dedup_mat_groups.append([(turn_id, q_text)])
 
-    prompt_mat_reps = [grp[0] for grp in dedup_mat_groups[:60]]
+    dedup_mat_groups.sort(key=lambda grp: -len(grp))
+    prompt_mat_reps = [grp[0] for grp in dedup_mat_groups[:MAX_AI_MATERIAL_GROUPS]]
 
     # 3. Synthesize English titles, unit attribution (including unmatched materials), and resolutions
     ai_payload = _synthesize_issues_ai(
@@ -951,17 +1363,26 @@ def build_unit_metrics_and_issues(
         web_turns=prompt_web_reps,
         unmatched_material_turns=prompt_mat_reps,
         web_turn_counts=prompt_web_counts,
+        web_turn_intents=prompt_web_intents,
+        web_turn_samples=prompt_web_samples,
     )
 
     issues: list[SynthesizedGapIssue] = []
-    ticket_by_ref = {f"T{i + 1}": rec for i, rec in enumerate(ticket_records[:50])}
-    web_group_by_ref = {f"W{i + 1}": grp for i, grp in enumerate(dedup_web_groups[:50])}
-    mat_group_by_ref = {f"M{i + 1}": grp for i, grp in enumerate(dedup_mat_groups[:60])}
+    ticket_by_ref = {f"T{i + 1}": rec for i, rec in enumerate(ticket_records[:MAX_AI_TICKETS])}
+    web_group_by_ref = {
+        f"W{i + 1}": grp for i, grp in enumerate(dedup_web_groups[:MAX_AI_WEB_CLUSTERS])
+    }
+    mat_group_by_ref = {
+        f"M{i + 1}": grp for i, grp in enumerate(dedup_mat_groups[:MAX_AI_MATERIAL_GROUPS])
+    }
 
     assigned_ticket_ids: set[str] = set()
     covered_web_ids: set[str] = set()
     web_unit_override: dict[str, UnitDescriptor | None] = {}
     material_unit_override: dict[str, UnitDescriptor | None] = {}
+    # Track emitted ticket clusters so deterministic fallback can merge related
+    # web turns into the same shared topic instead of creating fragmented rows.
+    ticket_topic_index: list[dict[str, Any]] = []
 
     if ai_payload:
         for w_ref in ai_payload.get("ignored_web_refs") or []:
@@ -1016,14 +1437,6 @@ def build_unit_metrics_and_issues(
                 for tk in group_tickets:
                     assigned_ticket_ids.add(tk.id)
 
-                related_web_count = 0
-                for w_ref in cluster.get("related_web_refs") or []:
-                    if isinstance(w_ref, str) and w_ref in web_group_by_ref:
-                        for w_rec in web_group_by_ref[w_ref]:
-                            if w_rec.id not in covered_web_ids and w_rec.id not in ignored_web_ids:
-                                covered_web_ids.add(w_rec.id)
-                                related_web_count += 1
-
                 cat_key: CategoryKey = (
                     explicit_cat
                     or normalize_category_key(cluster.get("category_key"))
@@ -1038,6 +1451,20 @@ def build_unit_metrics_and_issues(
                     units_by_num,
                     default_unit,
                 )
+
+                related_web_turns: list[WebTurnRecord] = []
+                for w_ref in cluster.get("related_web_refs") or []:
+                    if isinstance(w_ref, str) and w_ref in web_group_by_ref:
+                        for w_rec in web_group_by_ref[w_ref]:
+                            if w_rec.id not in covered_web_ids and w_rec.id not in ignored_web_ids:
+                                covered_web_ids.add(w_rec.id)
+                                if w_rec.id not in web_unit_override and unit is not None:
+                                    web_unit_override[w_rec.id] = unit
+                                if not _is_addressed_by_unit_material(w_rec, unit, unit_latest_material):
+                                    related_web_turns.append(w_rec)
+
+                related_web_count, _ = _dedup_web_turn_metrics(related_web_turns)
+
                 unit_label = unit.unit_label if unit else "General"
                 unit_title = unit.unit_title if unit else None
 
@@ -1050,30 +1477,60 @@ def build_unit_metrics_and_issues(
                     resolution = _default_proposed_resolution(cat_key, unit_label, unit_title, title)
 
                 ticket_count = len(group_tickets)
-                student_count = max(1, len({tk.student_id for tk in group_tickets}))
+                student_ids = {tk.student_id for tk in group_tickets if tk.student_id}
+                student_ids.update(w.user_id for w in related_web_turns if w.user_id)
+                student_count = max(1, len(student_ids))
                 base_priority = _normalize_priority(
                     cluster.get("priority"), _default_priority_for_category(cat_key)
                 )
                 priority = base_priority
                 if cat_key == "enrichment":
                     priority = "Medium" if ticket_count >= 3 else "Info"
-                elif ticket_count >= 3 and priority in ("Medium", "Low"):
+                elif (
+                    ticket_count >= 3
+                    or (
+                        related_web_count > 0
+                        and (ticket_count + related_web_count) >= thresholds.min_searches
+                        and student_count >= thresholds.min_students
+                    )
+                ) and priority in ("Medium", "Low"):
                     priority = "High"
 
                 latest = group_tickets[0]
-                priority_reason = (
-                    f"{ticket_count} tickets reported across {student_count} "
-                    f"student{'s' if student_count > 1 else ''}. Trending topic."
-                    if ticket_count > 1
-                    else f"Ticket #{latest.id[:8]} • {latest.student_name} ({latest.status})."
-                )
+                if related_web_count > 0:
+                    priority_reason = (
+                        f"{ticket_count} ticket{'s' if ticket_count > 1 else ''} + "
+                        f"{related_web_count} related web search{'es' if related_web_count > 1 else ''} "
+                        f"across {student_count} student{'s' if student_count > 1 else ''}. Consolidated topic."
+                    )
+                elif ticket_count > 1:
+                    priority_reason = (
+                        f"{ticket_count} tickets reported across {student_count} "
+                        f"student{'s' if student_count > 1 else ''}. Consolidated topic."
+                    )
+                else:
+                    priority_reason = f"Ticket #{latest.id[:8]} • {latest.student_name} ({latest.status})."
 
+                topic_tokens: set[str] = set(_extract_tokens(title))
+                for tk in group_tickets:
+                    topic_tokens.update(_extract_tokens(tk.question))
+                for w_rec in related_web_turns:
+                    topic_tokens.update(_extract_tokens(w_rec.question))
+
+                sample_questions = _collect_unique_questions(
+                    [tk.question for tk in group_tickets] + [w.question for w in related_web_turns]
+                )
+                resolution_steps = _normalize_resolution_steps(
+                    cluster.get("resolution_steps"), resolution
+                )
+                issue_idx = len(issues)
                 issues.append(
                     SynthesizedGapIssue(
                         id=latest.id,
                         source="ticket",
                         issue_title=title,
                         sample_question=latest.question,
+                        sample_questions=sample_questions,
                         unit_number=unit.unit_number if unit else None,
                         unit_label=unit_label,
                         unit_title=unit_title,
@@ -1082,14 +1539,28 @@ def build_unit_metrics_and_issues(
                         priority=priority,
                         priority_reason=priority_reason,
                         proposed_resolution=resolution,
+                        resolution_steps=resolution_steps,
                         ticket_count=ticket_count,
                         web_query_count=related_web_count,
                         student_count=student_count,
                         ticket_ids=[tk.id for tk in group_tickets],
+                        ticket_items=_ticket_refs_from_group(group_tickets),
                     )
                 )
+                ticket_topic_index.append(
+                    {
+                        "issue_idx": issue_idx,
+                        "unit_number": unit.unit_number if unit else None,
+                        "tokens": topic_tokens,
+                        "student_ids": student_ids,
+                        "web_turns": list(related_web_turns),
+                        "ticket_questions": [tk.question for tk in group_tickets],
+                    }
+                )
 
-        # Build web-only cluster issues from AI output (skipping ignored/out-of-scope web queries)
+        # Build web-only cluster issues from AI output (skipping ignored/out-of-scope
+        # queries, auto-clearing turns older than the unit's latest material upload,
+        # and suppressing low-volume clusters below dual-trigger thresholds).
         for idx, cluster in enumerate(ai_payload.get("web_clusters") or []):
             if not isinstance(cluster, dict):
                 continue
@@ -1111,47 +1582,46 @@ def build_unit_metrics_and_issues(
                 units_by_num,
                 default_unit,
             )
+            # Always record unit attribution for the left coverage bar chart even if
+            # this topic was addressed by newer materials or stays below threshold.
             for w in matched_web:
                 if w.id not in web_unit_override and unit is not None:
                     web_unit_override[w.id] = unit
+
+            active_web = [
+                w
+                for w in matched_web
+                if not _is_addressed_by_unit_material(w, unit, unit_latest_material)
+            ]
+            if not active_web:
+                continue
+
+            web_stats = _compute_web_topic_stats(active_web)
+            evaluated = _evaluate_web_gap_priority(web_stats, thresholds)
+            if evaluated is None:
+                continue
+            priority, priority_reason, display_web_count = evaluated
 
             unit_label = unit.unit_label if unit else "General"
             unit_title = unit.unit_title if unit else None
             title = str(cluster.get("issue_title") or "").strip()
             if len(title) < 6:
-                title = _clean_question_to_title(matched_web[0].question)
+                title = _clean_question_to_title(active_web[0].question)
 
             resolution = str(cluster.get("proposed_resolution") or "").strip()
             if len(resolution) < 10:
                 resolution = _default_proposed_resolution("telemetry", unit_label, unit_title, title)
-
-            count = len(matched_web)
-            student_count = max(1, len({w.user_id for w in matched_web if w.user_id}))
-            if count >= 10:
-                priority: PriorityLevel = "High"
-                priority_reason = (
-                    f"High web search reliance: {count} student inquiries triggered external "
-                    "web search (Threshold: ≥10 searches)."
-                )
-            elif count >= 4:
-                priority = "Medium"
-                priority_reason = (
-                    f"Moderate web search reliance: {count} student inquiries triggered external "
-                    "web search (Threshold: 4–9 searches)."
-                )
-            else:
-                priority = "Low"
-                priority_reason = (
-                    f"Low web search frequency: {count} student "
-                    f"inquir{'ies' if count > 1 else 'y'} triggered external search (Threshold: <4 searches)."
-                )
+            resolution_steps = _normalize_resolution_steps(
+                cluster.get("resolution_steps"), resolution
+            )
 
             issues.append(
                 SynthesizedGapIssue(
-                    id=f"web-cluster-{idx + 1}-{matched_web[0].id[:8]}",
+                    id=f"web-cluster-{idx + 1}-{active_web[0].id[:8]}",
                     source="web_search",
                     issue_title=title,
-                    sample_question=matched_web[0].question,
+                    sample_question=active_web[0].question,
+                    sample_questions=_collect_unique_questions([w.question for w in active_web]),
                     unit_number=unit.unit_number if unit else None,
                     unit_label=unit_label,
                     unit_title=unit_title,
@@ -1160,17 +1630,19 @@ def build_unit_metrics_and_issues(
                     priority=priority,
                     priority_reason=priority_reason,
                     proposed_resolution=resolution,
+                    resolution_steps=resolution_steps,
                     ticket_count=0,
-                    web_query_count=count,
-                    student_count=student_count,
+                    web_query_count=display_web_count,
+                    student_count=web_stats.student_count,
                     ticket_ids=[],
+                    ticket_items=[],
                 )
             )
 
     # 4. Deterministic fallback for any unassigned tickets (e.g. pytest or omitted by AI)
     unassigned_tickets = [tk for tk in ticket_records if tk.id not in assigned_ticket_ids]
     if unassigned_tickets:
-        fallback_groups: dict[tuple[str, CategoryKey, int | None], list[TicketRecord]] = {}
+        fallback_ticket_clusters: list[dict[str, Any]] = []
         for tk in unassigned_tickets:
             is_ext = is_external_language_or_off_scope(tk.question, course_name, units)
             cat_key = (
@@ -1179,11 +1651,33 @@ def build_unit_metrics_and_issues(
             )
             if cat_key == "telemetry":
                 cat_key = "others"
-            norm_key = " ".join(_extract_tokens(tk.question)[:5]) or tk.id[:8]
             unit_num = tk.unit_hint.unit_number if tk.unit_hint else None
-            fallback_groups.setdefault((norm_key, cat_key, unit_num), []).append(tk)
+            tk_tokens = set(_extract_tokens(tk.question))
 
-        for (_, cat_key, unit_num), group_tickets in fallback_groups.items():
+            matched_group: dict[str, Any] | None = None
+            for grp in fallback_ticket_clusters:
+                if grp["cat_key"] == cat_key and grp["unit_num"] == unit_num and _tokens_match_topic(
+                    tk_tokens, grp["tokens"]
+                ):
+                    matched_group = grp
+                    break
+            if matched_group is not None:
+                matched_group["tickets"].append(tk)
+                matched_group["tokens"].update(tk_tokens)
+            else:
+                fallback_ticket_clusters.append(
+                    {
+                        "cat_key": cat_key,
+                        "unit_num": unit_num,
+                        "tokens": set(tk_tokens),
+                        "tickets": [tk],
+                    }
+                )
+
+        for grp in fallback_ticket_clusters:
+            cat_key = grp["cat_key"]
+            unit_num = grp["unit_num"]
+            group_tickets: list[TicketRecord] = grp["tickets"]
             latest = group_tickets[0]
             unit = (
                 units_by_num.get(unit_num)
@@ -1202,7 +1696,8 @@ def build_unit_metrics_and_issues(
             )
 
             ticket_count = len(group_tickets)
-            student_count = max(1, len({tk.student_id for tk in group_tickets}))
+            student_ids = {tk.student_id for tk in group_tickets if tk.student_id}
+            student_count = max(1, len(student_ids))
             priority = _default_priority_for_category(cat_key)
             if cat_key == "enrichment":
                 priority = "Medium" if ticket_count >= 3 else "Info"
@@ -1211,17 +1706,26 @@ def build_unit_metrics_and_issues(
 
             priority_reason = (
                 f"{ticket_count} tickets reported across {student_count} "
-                f"student{'s' if student_count > 1 else ''}. Trending topic."
+                f"student{'s' if student_count > 1 else ''}. Consolidated topic."
                 if ticket_count > 1
                 else f"Ticket #{latest.id[:8]} • {latest.student_name} ({latest.status})."
             )
 
+            ticket_qs = [tk.question for tk in group_tickets]
+            resolution_steps = (
+                [resolution]
+                if is_ext_group
+                else _default_resolution_steps(ticket_qs, unit_label, unit_title, title, cat_key)
+            )
+
+            issue_idx = len(issues)
             issues.append(
                 SynthesizedGapIssue(
                     id=latest.id,
                     source="ticket",
                     issue_title=title,
                     sample_question=latest.question,
+                    sample_questions=_collect_unique_questions(ticket_qs),
                     unit_number=unit.unit_number if unit else None,
                     unit_label=unit_label,
                     unit_title=unit_title,
@@ -1230,28 +1734,141 @@ def build_unit_metrics_and_issues(
                     priority=priority,
                     priority_reason=priority_reason,
                     proposed_resolution=resolution,
+                    resolution_steps=resolution_steps,
                     ticket_count=ticket_count,
                     web_query_count=0,
                     student_count=student_count,
                     ticket_ids=[tk.id for tk in group_tickets],
+                    ticket_items=_ticket_refs_from_group(group_tickets),
                 )
             )
+            ticket_topic_index.append(
+                {
+                    "issue_idx": issue_idx,
+                    "unit_number": unit.unit_number if unit else None,
+                    "tokens": set(grp["tokens"]),
+                    "student_ids": student_ids,
+                    "web_turns": [],
+                    "ticket_questions": [tk.question for tk in group_tickets],
+                }
+            )
 
-    # 5. Deterministic fallback for any unassigned in-scope web-fallback turns
+    # 5. Deterministic fallback for any unassigned in-scope web-fallback turns:
+    #    (a) Skip turns already addressed by newer unit material uploads.
+    #    (b) Merge related unaddressed web turns into matching active ticket topics first.
+    #    (c) Consolidate remaining web turns into shared topics per unit and
+    #        only emit topics that pass dual-trigger thresholds.
     unassigned_web = [
         w
         for w in web_records
         if w.id not in covered_web_ids and w.id not in ignored_web_ids
     ]
     if unassigned_web:
-        web_groups: dict[tuple[str, int | None], list[WebTurnRecord]] = {}
-        for w in unassigned_web:
-            norm_key = " ".join(_extract_tokens(w.question)[:5]) or w.id[:8]
-            unit = web_unit_override.get(w.id, w.unit_hint)
-            unit_num = unit.unit_number if unit else None
-            web_groups.setdefault((norm_key, unit_num), []).append(w)
+        remaining_web: list[WebTurnRecord] = []
+        updated_ticket_entries: set[int] = set()
 
-        for idx, ((_, unit_num), group_web) in enumerate(web_groups.items()):
+        for w in unassigned_web:
+            unit = web_unit_override.get(w.id, w.unit_hint) or default_unit
+            if _is_addressed_by_unit_material(w, unit, unit_latest_material):
+                continue
+            unit_num = unit.unit_number if unit else None
+            w_tokens = set(_extract_tokens(w.question))
+
+            matched_ticket_entry: dict[str, Any] | None = None
+            for entry in ticket_topic_index:
+                if entry["unit_number"] == unit_num and _tokens_match_topic(w_tokens, entry["tokens"]):
+                    matched_ticket_entry = entry
+                    break
+
+            if matched_ticket_entry is not None:
+                covered_web_ids.add(w.id)
+                matched_ticket_entry["web_turns"].append(w)
+                matched_ticket_entry["tokens"].update(w_tokens)
+                if w.user_id:
+                    matched_ticket_entry["student_ids"].add(w.user_id)
+                updated_ticket_entries.add(matched_ticket_entry["issue_idx"])
+            else:
+                remaining_web.append(w)
+
+        for entry in ticket_topic_index:
+            issue_idx = entry["issue_idx"]
+            if issue_idx not in updated_ticket_entries:
+                continue
+            existing = issues[issue_idx]
+            related_web_count, _ = _dedup_web_turn_metrics(entry["web_turns"])
+            student_count = max(1, len(entry["student_ids"]))
+            priority = existing.priority
+            if (
+                existing.category_key != "enrichment"
+                and related_web_count > 0
+                and (existing.ticket_count + related_web_count) >= thresholds.min_searches
+                and student_count >= thresholds.min_students
+                and priority in ("Medium", "Low")
+            ):
+                priority = "High"
+            priority_reason = (
+                f"{existing.ticket_count} ticket{'s' if existing.ticket_count > 1 else ''} + "
+                f"{related_web_count} related web search{'es' if related_web_count > 1 else ''} "
+                f"across {student_count} student{'s' if student_count > 1 else ''}. Consolidated topic."
+            )
+            merged_questions = _collect_unique_questions(
+                list(entry.get("ticket_questions") or [])
+                + [w.question for w in entry["web_turns"]]
+            )
+            merged_steps = (
+                existing.resolution_steps
+                if len(existing.resolution_steps) > 1 or existing.category_key == "enrichment"
+                else _default_resolution_steps(
+                    merged_questions,
+                    existing.unit_label,
+                    existing.unit_title,
+                    existing.issue_title,
+                    existing.category_key,
+                )
+            )
+            issues[issue_idx] = existing.model_copy(
+                update={
+                    "web_query_count": related_web_count,
+                    "student_count": student_count,
+                    "priority": priority,
+                    "priority_reason": priority_reason,
+                    "sample_questions": merged_questions,
+                    "resolution_steps": merged_steps,
+                }
+            )
+
+        web_topic_clusters: list[dict[str, Any]] = []
+        for w in remaining_web:
+            unit = web_unit_override.get(w.id, w.unit_hint) or default_unit
+            unit_num = unit.unit_number if unit else None
+            w_tokens = set(_extract_tokens(w.question))
+
+            matched_web_grp: dict[str, Any] | None = None
+            for grp in web_topic_clusters:
+                if grp["unit_num"] == unit_num and _tokens_match_topic(w_tokens, grp["tokens"]):
+                    matched_web_grp = grp
+                    break
+            if matched_web_grp is not None:
+                matched_web_grp["turns"].append(w)
+                matched_web_grp["tokens"].update(w_tokens)
+            else:
+                web_topic_clusters.append(
+                    {
+                        "unit_num": unit_num,
+                        "tokens": set(w_tokens),
+                        "turns": [w],
+                    }
+                )
+
+        for idx, grp in enumerate(web_topic_clusters):
+            group_web: list[WebTurnRecord] = grp["turns"]
+            web_stats = _compute_web_topic_stats(group_web)
+            evaluated = _evaluate_web_gap_priority(web_stats, thresholds)
+            if evaluated is None:
+                continue
+            priority, priority_reason, display_web_count = evaluated
+
+            unit_num = grp["unit_num"]
             unit = (
                 units_by_num.get(unit_num)
                 if unit_num is not None
@@ -1261,26 +1878,10 @@ def build_unit_metrics_and_issues(
             unit_title = unit.unit_title if unit else None
             title = _clean_question_to_title(group_web[0].question)
             resolution = _default_proposed_resolution("telemetry", unit_label, unit_title, title)
-            count = len(group_web)
-            student_count = max(1, len({w.user_id for w in group_web if w.user_id}))
-            if count >= 10:
-                priority = "High"
-                priority_reason = (
-                    f"High web search reliance: {count} student inquiries triggered external "
-                    "web search (Threshold: ≥10 searches)."
-                )
-            elif count >= 4:
-                priority = "Medium"
-                priority_reason = (
-                    f"Moderate web search reliance: {count} student inquiries triggered external "
-                    "web search (Threshold: 4–9 searches)."
-                )
-            else:
-                priority = "Low"
-                priority_reason = (
-                    f"Low web search frequency: {count} student "
-                    f"inquir{'ies' if count > 1 else 'y'} triggered external search (Threshold: <4 searches)."
-                )
+            web_qs = [w.question for w in group_web]
+            resolution_steps = _default_resolution_steps(
+                web_qs, unit_label, unit_title, title, "telemetry"
+            )
 
             issues.append(
                 SynthesizedGapIssue(
@@ -1288,6 +1889,7 @@ def build_unit_metrics_and_issues(
                     source="web_search",
                     issue_title=title,
                     sample_question=group_web[0].question,
+                    sample_questions=_collect_unique_questions(web_qs),
                     unit_number=unit.unit_number if unit else None,
                     unit_label=unit_label,
                     unit_title=unit_title,
@@ -1296,18 +1898,20 @@ def build_unit_metrics_and_issues(
                     priority=priority,
                     priority_reason=priority_reason,
                     proposed_resolution=resolution,
+                    resolution_steps=resolution_steps,
                     ticket_count=0,
-                    web_query_count=count,
-                    student_count=student_count,
+                    web_query_count=display_web_count,
+                    student_count=web_stats.student_count,
                     ticket_ids=[],
+                    ticket_items=[],
                 )
             )
 
-    # Sort issues: Priority -> impact count -> unit
+    # Sort issues: Priority -> combined impact count -> unit
     issues.sort(
         key=lambda item: (
             _PRIORITY_ORDER.get(item.priority, 9),
-            -max(item.ticket_count, item.web_query_count, 1),
+            -max(item.ticket_count + item.web_query_count, 1),
             item.unit_number if item.unit_number is not None else 999,
             item.issue_title.lower(),
         )
