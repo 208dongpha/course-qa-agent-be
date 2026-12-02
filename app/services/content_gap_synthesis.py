@@ -99,6 +99,52 @@ _TRIVIAL_CHAT_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Canonical external programming languages & off-syllabus ecosystems.
+# Any language/ecosystem mentioned in the course name or syllabus units is
+# treated as IN-SCOPE automatically (so e.g. Python is in-scope for a Python
+# course, while Python/Java/Go/Rust are out-of-scope for a C++ course).
+_LANGUAGE_OR_ECOSYSTEM_PATTERNS: dict[str, re.Pattern[str]] = {
+    "python": re.compile(r"\bpython\b", re.IGNORECASE),
+    "cpp": re.compile(r"(?:c\+\+|\bcpp\b)", re.IGNORECASE),
+    "java": re.compile(r"\bjava\b", re.IGNORECASE),
+    "javascript": re.compile(r"\b(?:javascript|node\.?js|react|angular|vue\.?js)\b", re.IGNORECASE),
+    "typescript": re.compile(r"\btypescript\b", re.IGNORECASE),
+    "csharp": re.compile(r"(?:c#|\bcsharp\b|\.net\b)", re.IGNORECASE),
+    "rust": re.compile(r"\brust\b", re.IGNORECASE),
+    "golang": re.compile(r"(?:\bgolang\b|\bGo\b)"),
+    "php": re.compile(r"\bphp\b", re.IGNORECASE),
+    "ruby": re.compile(r"\bruby\b", re.IGNORECASE),
+    "swift": re.compile(r"\bswift\b", re.IGNORECASE),
+    "kotlin": re.compile(r"\bkotlin\b", re.IGNORECASE),
+    "lua": re.compile(r"\blua\b", re.IGNORECASE),
+    "graphics_game": re.compile(
+        r"\b(?:vulkan|opengl|directx|unreal\s+engine|unity\s+engine|hack\s*game)\b",
+        re.IGNORECASE,
+    ),
+}
+
+# Generic cross-language comparison phrases that do not name a specific external
+# language (e.g. "compared to higher-level languages", "so với ngôn ngữ khác").
+_GENERIC_CROSS_LANGUAGE_RE = re.compile(
+    r"(?:"
+    r"higher[-\s]level\s+languages?|"
+    r"other\s+(?:programming\s+)?languages?|"
+    r"managed\s+languages?|"
+    r"garbage[-\s]collected\s+languages?|"
+    r"interpreted\s+languages?|"
+    r"ng[oô]n\s+ng[uữ]\s+(?:l[aậ]p\s+tr[iì]nh\s+|b[aậ]c\s+cao\s+)?kh[aá]c"
+    r")",
+    re.IGNORECASE,
+)
+
+# Pure meta/file-browsing inquiries asking to summarize an uploaded syllabus/file
+# rather than asking a conceptual or technical course question.
+_META_FILE_INQUIRY_RE = re.compile(
+    r"(?:contents?\s+(?:in|of)\s+['\"][^'\"]+\.(?:xlsx|xls|pdf|docx|pptx|csv)['\"]|"
+    r"what(?:'s|\s+is)\s+in\s+['\"][^'\"]+syllabus[^'\"]*['\"])",
+    re.IGNORECASE,
+)
+
 _EXPLICIT_UNIT_RE = re.compile(
     r"\b(?:unit|module|ch[uươ]ơng|tu[aầ]n)\s*#?\s*(\d{1,2})\b",
     re.IGNORECASE,
@@ -215,6 +261,47 @@ def is_trivial_inquiry(text: str | None) -> bool:
     if len(cleaned) < 4:
         return True
     return bool(_TRIVIAL_CHAT_RE.match(cleaned))
+
+
+def is_external_language_or_off_scope(
+    question: str,
+    course_name: str,
+    units: list[UnitDescriptor],
+) -> bool:
+    """Return True when a query mentions a programming language/ecosystem outside this course's syllabus.
+
+    Fully course-aware: languages present in ``course_name`` or any ``SyllabusUnit``
+    title/outline are treated as in-scope for that class.
+    """
+
+    q_text = (question or "").strip()
+    if not q_text:
+        return False
+
+    if _GENERIC_CROSS_LANGUAGE_RE.search(q_text):
+        return True
+
+    course_context = " ".join(
+        [course_name or "", *[f"{u.unit_title} {u.outline}" for u in units]]
+    )
+    in_scope_langs = {
+        lang
+        for lang, pattern in _LANGUAGE_OR_ECOSYSTEM_PATTERNS.items()
+        if pattern.search(course_context)
+    }
+
+    for lang, pattern in _LANGUAGE_OR_ECOSYSTEM_PATTERNS.items():
+        if lang in in_scope_langs:
+            continue
+        if pattern.search(q_text):
+            return True
+    return False
+
+
+def is_meta_file_inquiry(question: str) -> bool:
+    """Return True for pure file/syllabus-spreadsheet listing prompts (not a content gap)."""
+
+    return bool(_META_FILE_INQUIRY_RE.search((question or "").strip()))
 
 
 def normalize_category_key(raw: str | None) -> CategoryKey | None:
@@ -560,6 +647,7 @@ def _synthesize_issues_ai(
     tickets: list[TicketRecord],
     web_turns: list[WebTurnRecord],
     unmatched_material_turns: list[tuple[str, str]] | None = None,
+    web_turn_counts: list[int] | None = None,
 ) -> dict[str, Any] | None:
     """Single batched LLM call that distills tickets & web turns into concise English gaps."""
 
@@ -572,6 +660,9 @@ def _synthesize_issues_ai(
     # Cap input size to stay fast and well within prompt budgets.
     capped_tickets = tickets[:50]
     capped_web = web_turns[:50]
+    capped_counts = (
+        web_turn_counts[:50] if web_turn_counts and len(web_turn_counts) >= len(capped_web) else [1] * len(capped_web)
+    )
     capped_mat = unmatched_mat[:60]
 
     if units:
@@ -596,7 +687,7 @@ def _synthesize_issues_ai(
         for idx, t in enumerate(capped_tickets)
     ]
     web_lines = [
-        f"W{idx + 1} | unit_hint={w.unit_hint.unit_number if w.unit_hint else 'none'} | "
+        f"W{idx + 1} (x{capped_counts[idx]}) | unit_hint={w.unit_hint.unit_number if w.unit_hint else 'none'} | "
         f"question=\"{w.question[:300]}\""
         for idx, w in enumerate(capped_web)
     ]
@@ -613,7 +704,7 @@ Course Syllabus Units:
 Active Student Tickets (open inquiries needing instructor action):
 {chr(10).join(ticket_lines) if ticket_lines else "(none)"}
 
-Web-Fallback Chat Inquiries (questions that course materials could not fully answer):
+Web-Fallback Chat Inquiries (deduplicated; xN = number of occurrences):
 {chr(10).join(web_lines) if web_lines else "(none)"}
 
 Course-Material Chat Inquiries needing Unit Attribution (already answered from course materials):
@@ -622,18 +713,24 @@ Course-Material Chat Inquiries needing Unit Attribution (already answered from c
 Your tasks:
 1. Cluster semantically duplicate/overlapping tickets into concise gap themes (ticket_clusters).
    - IMPORTANT: Only merge two tickets if they ask about the same core topic AND share the same explicit_category (or at least one has explicit_category=none).
-   - EVERY ticket reference T1..T{len(capped_tickets)} MUST appear in exactly one ticket_cluster.
-   - If a web inquiry (W#) asks about the exact same gap already tracked by a ticket cluster, list it in that ticket cluster's "related_web_refs" so it is not duplicated in web_clusters.
-2. Cluster the remaining web-fallback inquiries (not listed in any ticket cluster's related_web_refs) into concise gap themes (web_clusters).
-3. For EVERY cluster (both ticket_clusters and web_clusters):
+   - EVERY ticket reference T1..T{len(capped_tickets)} MUST appear in exactly one ticket_cluster (never drop an active student ticket, because the instructor must still respond to it).
+   - If a ticket asks about another programming language not taught in this course, cross-language comparisons (e.g. comparing this course's language to an external language), or extracurricular curiosity outside the syllabus:
+     * Preserve explicit_category if set; otherwise set category_key="enrichment".
+     * Set priority="Info".
+     * Write proposed_resolution explicitly stating NO core syllabus update is needed (e.g. "Out-of-scope cross-language curiosity — no syllabus update needed; reply directly or share an optional external reading link.").
+   - Only list a web inquiry (W#) in a ticket cluster's "related_web_refs" when W# asks about the **EXACT same narrow sub-topic** as that ticket (e.g. both about pointer dereference or both about memory leaks in new/delete). Do NOT absorb distinct technical sub-topics (e.g. keep Fibonacci recursion/memoization separate from a nullptr segfault ticket!).
+2. Filter & cluster the remaining web-fallback inquiries (not listed in any ticket cluster's related_web_refs):
+   - **CRITICAL SCOPE FILTER (`ignored_web_refs`):** Any web-fallback inquiry (W#) that primarily asks about **other programming languages not in this course's syllabus** (including generic comparisons with "higher-level languages" / "other languages"), unrelated frameworks/domains (e.g. game engines/hacking/unrelated stacks), pure file-listing meta questions (e.g. "what's in the syllabus spreadsheet"), or general off-syllabus curiosity MUST be placed in `"ignored_web_refs"` and **OMITTED from `web_clusters`** — instructors must NOT be told to update course materials with another language's content!
+   - **KEEP IN `web_clusters`:** In-scope course gaps AND in-scope comparisons between concepts taught inside THIS course's syllabus (e.g. comparing two algorithms, data structures, or techniques belonging to the units above).
+3. For EVERY cluster (both ticket_clusters and in-scope web_clusters):
    - "issue_title": A sharp, distilled **English** title (6 to 14 words) summarizing the core technical or learning gap.
      * ALWAYS translate and synthesize into clean English even if the student wrote in Vietnamese.
      * NEVER copy verbatim conversational student text (e.g. never write "Thầy cô cho em hỏi..." or "Can you explain...").
    - "unit_number": {unit_rule}
    - "category_key": For ticket_clusters, preserve explicit_category when not "none"; otherwise choose exactly one of ["materials", "exercises", "theory", "debugging", "enrichment", "others"].
    - "priority": One of ["High", "Medium", "Low", "Info"] based on pedagogical impact (blocking errors, core lab/exam gaps = High; conceptual/code clarification = Medium; minor administrative/edge detail = Low; beyond-syllabus curiosity = Info).
-   - "proposed_resolution": ONE concrete, specific, actionable **English** recommendation (12 to 24 words) telling the instructor exactly what to add, clarify, or update in that unit's lecture notes, lab guide, or exam/project rubric to close THIS specific gap. Never output generic boilerplate.
-4. Return "web_unit_map": a JSON object mapping EVERY W# ref (W1..W{len(capped_web)}) to its best unit_number ({unit_rule}).
+   - "proposed_resolution": ONE concrete, specific, actionable **English** recommendation (12 to 24 words) telling the instructor exactly what to add, clarify, or update in that unit's lecture notes, lab guide, or exam/project rubric to close THIS specific gap (or noting no syllabus update is needed for out-of-scope enrichment tickets). Never output generic boilerplate.
+4. Return "web_unit_map": a JSON object mapping EVERY in-scope W# ref (not in ignored_web_refs) to its best unit_number ({unit_rule}).
 5. Return "material_unit_map": a JSON object mapping EVERY M# ref (M1..M{len(capped_mat)}) to its best unit_number ({unit_rule}) so material-covered questions are attributed accurately across syllabus units.
 
 Return ONLY valid JSON matching this schema:
@@ -658,6 +755,7 @@ Return ONLY valid JSON matching this schema:
       "proposed_resolution": "..."
     }}
   ],
+  "ignored_web_refs": ["W2"],
   "web_unit_map": {{
     "W1": 2
   }},
@@ -802,20 +900,63 @@ def build_unit_metrics_and_issues(
         if unit_hint is None
     ]
 
+    # Pre-filter out-of-scope / meta-file web inquiries BEFORE calling LLM to save
+    # tokens and preserve the prompt cap for genuine in-scope curriculum gaps.
+    ignored_web_ids: set[str] = {
+        w.id
+        for w in web_records
+        if is_external_language_or_off_scope(w.question, course_name, units)
+        or is_meta_file_inquiry(w.question)
+    }
+
+    # Deduplicate identical in-scope web questions before passing to LLM so
+    # 50 unique entries can represent hundreds of real student queries.
+    dedup_web_groups: list[list[WebTurnRecord]] = []
+    web_group_by_norm: dict[str, int] = {}
+    for w in web_records:
+        if w.id in ignored_web_ids:
+            continue
+        norm_q = re.sub(r"\s+", " ", w.question.strip().lower())
+        existing_idx = web_group_by_norm.get(norm_q)
+        if existing_idx is not None:
+            dedup_web_groups[existing_idx].append(w)
+        else:
+            web_group_by_norm[norm_q] = len(dedup_web_groups)
+            dedup_web_groups.append([w])
+
+    prompt_web_reps = [grp[0] for grp in dedup_web_groups[:50]]
+    prompt_web_counts = [len(grp) for grp in dedup_web_groups[:50]]
+
+    # Deduplicate identical unmatched material questions before sending to LLM so
+    # 60 unique entries can attribute hundreds of material-covered turns accurately.
+    dedup_mat_groups: list[list[tuple[str, str]]] = []
+    mat_group_by_norm: dict[str, int] = {}
+    for turn_id, q_text in unmatched_material_turns:
+        norm_q = re.sub(r"\s+", " ", q_text.strip().lower())
+        existing_idx = mat_group_by_norm.get(norm_q)
+        if existing_idx is not None:
+            dedup_mat_groups[existing_idx].append((turn_id, q_text))
+        else:
+            mat_group_by_norm[norm_q] = len(dedup_mat_groups)
+            dedup_mat_groups.append([(turn_id, q_text)])
+
+    prompt_mat_reps = [grp[0] for grp in dedup_mat_groups[:60]]
+
     # 3. Synthesize English titles, unit attribution (including unmatched materials), and resolutions
     ai_payload = _synthesize_issues_ai(
         db=db,
         course_name=course_name,
         units=units,
         tickets=ticket_records,
-        web_turns=web_records,
-        unmatched_material_turns=unmatched_material_turns,
+        web_turns=prompt_web_reps,
+        unmatched_material_turns=prompt_mat_reps,
+        web_turn_counts=prompt_web_counts,
     )
 
     issues: list[SynthesizedGapIssue] = []
     ticket_by_ref = {f"T{i + 1}": rec for i, rec in enumerate(ticket_records[:50])}
-    web_by_ref = {f"W{i + 1}": rec for i, rec in enumerate(web_records[:50])}
-    mat_id_by_ref = {f"M{i + 1}": tid for i, (tid, _) in enumerate(unmatched_material_turns[:60])}
+    web_group_by_ref = {f"W{i + 1}": grp for i, grp in enumerate(dedup_web_groups[:50])}
+    mat_group_by_ref = {f"M{i + 1}": grp for i, grp in enumerate(dedup_mat_groups[:60])}
 
     assigned_ticket_ids: set[str] = set()
     covered_web_ids: set[str] = set()
@@ -823,23 +964,29 @@ def build_unit_metrics_and_issues(
     material_unit_override: dict[str, UnitDescriptor | None] = {}
 
     if ai_payload:
+        for w_ref in ai_payload.get("ignored_web_refs") or []:
+            if isinstance(w_ref, str) and w_ref in web_group_by_ref:
+                for w_rec in web_group_by_ref[w_ref]:
+                    ignored_web_ids.add(w_rec.id)
+
         raw_web_unit_map = ai_payload.get("web_unit_map")
         if isinstance(raw_web_unit_map, dict):
             for ref, u_num in raw_web_unit_map.items():
-                w_rec = web_by_ref.get(str(ref))
-                if w_rec is not None:
-                    web_unit_override[w_rec.id] = _resolve_unit(
-                        u_num, w_rec.unit_hint, units_by_num, default_unit
-                    )
+                grp = web_group_by_ref.get(str(ref))
+                if grp:
+                    for w_rec in grp:
+                        web_unit_override[w_rec.id] = _resolve_unit(
+                            u_num, w_rec.unit_hint, units_by_num, default_unit
+                        )
 
         raw_mat_unit_map = ai_payload.get("material_unit_map")
         if isinstance(raw_mat_unit_map, dict):
             for ref, u_num in raw_mat_unit_map.items():
-                mat_id = mat_id_by_ref.get(str(ref))
-                if mat_id is not None:
-                    material_unit_override[mat_id] = _resolve_unit(
-                        u_num, None, units_by_num, default_unit
-                    )
+                mat_grp = mat_group_by_ref.get(str(ref))
+                if mat_grp:
+                    resolved_mat_unit = _resolve_unit(u_num, None, units_by_num, default_unit)
+                    for mat_id, _ in mat_grp:
+                        material_unit_override[mat_id] = resolved_mat_unit
 
         # Build ticket cluster issues from AI output
         for cluster in ai_payload.get("ticket_clusters") or []:
@@ -869,9 +1016,13 @@ def build_unit_metrics_and_issues(
                 for tk in group_tickets:
                     assigned_ticket_ids.add(tk.id)
 
+                related_web_count = 0
                 for w_ref in cluster.get("related_web_refs") or []:
-                    if isinstance(w_ref, str) and w_ref in web_by_ref:
-                        covered_web_ids.add(web_by_ref[w_ref].id)
+                    if isinstance(w_ref, str) and w_ref in web_group_by_ref:
+                        for w_rec in web_group_by_ref[w_ref]:
+                            if w_rec.id not in covered_web_ids and w_rec.id not in ignored_web_ids:
+                                covered_web_ids.add(w_rec.id)
+                                related_web_count += 1
 
                 cat_key: CategoryKey = (
                     explicit_cat
@@ -932,24 +1083,23 @@ def build_unit_metrics_and_issues(
                         priority_reason=priority_reason,
                         proposed_resolution=resolution,
                         ticket_count=ticket_count,
-                        web_query_count=0,
+                        web_query_count=related_web_count,
                         student_count=student_count,
                         ticket_ids=[tk.id for tk in group_tickets],
                     )
                 )
 
-        # Build web-only cluster issues from AI output
+        # Build web-only cluster issues from AI output (skipping ignored/out-of-scope web queries)
         for idx, cluster in enumerate(ai_payload.get("web_clusters") or []):
             if not isinstance(cluster, dict):
                 continue
             refs = cluster.get("web_refs") or []
-            matched_web = [
-                web_by_ref[ref]
-                for ref in refs
-                if isinstance(ref, str)
-                and ref in web_by_ref
-                and web_by_ref[ref].id not in covered_web_ids
-            ]
+            matched_web: list[WebTurnRecord] = []
+            for ref in refs:
+                if isinstance(ref, str) and ref in web_group_by_ref:
+                    for w_rec in web_group_by_ref[ref]:
+                        if w_rec.id not in covered_web_ids and w_rec.id not in ignored_web_ids:
+                            matched_web.append(w_rec)
             if not matched_web:
                 continue
             for w in matched_web:
@@ -1022,7 +1172,11 @@ def build_unit_metrics_and_issues(
     if unassigned_tickets:
         fallback_groups: dict[tuple[str, CategoryKey, int | None], list[TicketRecord]] = {}
         for tk in unassigned_tickets:
-            cat_key = tk.explicit_category or infer_category_from_text(tk.question)
+            is_ext = is_external_language_or_off_scope(tk.question, course_name, units)
+            cat_key = (
+                tk.explicit_category
+                or ("enrichment" if is_ext else infer_category_from_text(tk.question))
+            )
             if cat_key == "telemetry":
                 cat_key = "others"
             norm_key = " ".join(_extract_tokens(tk.question)[:5]) or tk.id[:8]
@@ -1039,7 +1193,13 @@ def build_unit_metrics_and_issues(
             unit_label = unit.unit_label if unit else "General"
             unit_title = unit.unit_title if unit else None
             title = _clean_question_to_title(latest.question)
-            resolution = _default_proposed_resolution(cat_key, unit_label, unit_title, title)
+            is_ext_group = is_external_language_or_off_scope(latest.question, course_name, units)
+            resolution = (
+                "Out-of-scope cross-language or external curiosity — no core syllabus update needed; "
+                "reply directly or share an optional external reference link."
+                if is_ext_group
+                else _default_proposed_resolution(cat_key, unit_label, unit_title, title)
+            )
 
             ticket_count = len(group_tickets)
             student_count = max(1, len({tk.student_id for tk in group_tickets}))
@@ -1077,8 +1237,12 @@ def build_unit_metrics_and_issues(
                 )
             )
 
-    # 5. Deterministic fallback for any unassigned web-fallback turns
-    unassigned_web = [w for w in web_records if w.id not in covered_web_ids]
+    # 5. Deterministic fallback for any unassigned in-scope web-fallback turns
+    unassigned_web = [
+        w
+        for w in web_records
+        if w.id not in covered_web_ids and w.id not in ignored_web_ids
+    ]
     if unassigned_web:
         web_groups: dict[tuple[str, int | None], list[WebTurnRecord]] = {}
         for w in unassigned_web:
@@ -1163,6 +1327,8 @@ def build_unit_metrics_and_issues(
             general_bucket["material"] += 1
 
     for w in web_records:
+        if w.id in ignored_web_ids:
+            continue
         resolved_unit = web_unit_override.get(w.id) or w.unit_hint or default_unit
         if resolved_unit is not None and resolved_unit.unit_number in unit_buckets:
             unit_buckets[resolved_unit.unit_number]["web"] += 1

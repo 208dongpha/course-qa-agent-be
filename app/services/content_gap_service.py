@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+import threading
 import uuid
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
@@ -36,7 +37,18 @@ logger = logging.getLogger(__name__)
 # In-memory cache for dashboard responses: class_id -> (cached_at, response)
 _DASHBOARD_CACHE: dict[uuid.UUID, tuple[datetime, ContentGapDashboardResponse]] = {}
 _DASHBOARD_CACHE_FINGERPRINTS: dict[uuid.UUID, tuple[Any, ...]] = {}
+_CLASS_COMPUTE_LOCKS: dict[uuid.UUID, threading.Lock] = {}
+_CLASS_LOCKS_GUARD = threading.Lock()
 CACHE_TTL_SECONDS = 1800  # 30 minutes
+
+
+def _get_class_lock(class_id: uuid.UUID) -> threading.Lock:
+    with _CLASS_LOCKS_GUARD:
+        lock = _CLASS_COMPUTE_LOCKS.get(class_id)
+        if lock is None:
+            lock = threading.Lock()
+            _CLASS_COMPUTE_LOCKS[class_id] = lock
+        return lock
 
 # Strict-chat refusal text; the dashboard must not count it as a material answer.
 _NO_EVIDENCE_PREFIX = "I could not find enough evidence in this class's materials"
@@ -1044,17 +1056,41 @@ def compute_content_gap_dashboard(
     class_id: uuid.UUID,
     force_refresh: bool = False,
 ) -> ContentGapDashboardResponse:
-    """Compute deduplicated content gap dashboard with questions grouped by reason (AI-91)."""
+    """Compute deduplicated content gap dashboard with singleflight per-class locking (AI-91)."""
     now = datetime.now(UTC)
     thirty_days_ago = now - timedelta(days=30)
     fingerprint = _dashboard_fingerprint(db, class_id, thirty_days_ago)
 
-    # Check in-memory cache (auto-invalidates when chats, active tickets, or syllabus change)
+    # Fast-path cache hit (unlocked)
     if not force_refresh and class_id in _DASHBOARD_CACHE:
         cached_at, cached_resp = _DASHBOARD_CACHE[class_id]
         cached_fp = _DASHBOARD_CACHE_FINGERPRINTS.get(class_id)
         if cached_fp == fingerprint and (now - cached_at).total_seconds() < CACHE_TTL_SECONDS:
             return cached_resp
+
+    # Singleflight per class: concurrent requests wait for the first computation and
+    # reuse its cached result instead of firing duplicate Gemini calls.
+    with _get_class_lock(class_id):
+        now = datetime.now(UTC)
+        if not force_refresh and class_id in _DASHBOARD_CACHE:
+            cached_at, cached_resp = _DASHBOARD_CACHE[class_id]
+            cached_fp = _DASHBOARD_CACHE_FINGERPRINTS.get(class_id)
+            if cached_fp == fingerprint and (now - cached_at).total_seconds() < CACHE_TTL_SECONDS:
+                return cached_resp
+        return _compute_content_gap_dashboard_uncached(
+            db, class_id, now=now, thirty_days_ago=thirty_days_ago, fingerprint=fingerprint
+        )
+
+
+def _compute_content_gap_dashboard_uncached(
+    db: Session,
+    class_id: uuid.UUID,
+    *,
+    now: datetime,
+    thirty_days_ago: datetime,
+    fingerprint: tuple[Any, ...],
+) -> ContentGapDashboardResponse:
+    """Internal uncached computation executed under the per-class singleflight lock."""
 
     # 1. Enrolled student count
     enrolled_count = (

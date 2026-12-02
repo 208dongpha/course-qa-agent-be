@@ -432,3 +432,168 @@ def test_json_extraction_in_ai_invoker(python_class_db, monkeypatch):
     )
     assert result is not None
     assert result["ticket_clusters"][0]["issue_title"] == payload["ticket_clusters"][0]["issue_title"]
+
+
+def test_course_aware_external_language_filtering(python_class_db):
+    """Cross-language/external web fallbacks are skipped, while in-scope comparisons stay."""
+    db = python_class_db
+    class_id = db.info["class_id"]
+    students = db.info["students"]
+    units = content_gap_synthesis.load_class_units(db, class_id)
+
+    # In a Python course: Python is IN-SCOPE, Rust/Java/C++ are EXTERNAL
+    assert (
+        content_gap_synthesis.is_external_language_or_off_scope(
+            "So sánh RAG và Fine-tuning khi làm dự án AI bằng Python",
+            "Python for Applied AI",
+            units,
+        )
+        is False
+    )
+    assert (
+        content_gap_synthesis.is_external_language_or_off_scope(
+            "So sánh Python với Rust và Java về hiệu năng runtime",
+            "Python for Applied AI",
+            units,
+        )
+        is True
+    )
+
+    # In a C++ course: C++ is IN-SCOPE, Python/Go/Java are EXTERNAL
+    cpp_units = [
+        content_gap_synthesis.UnitDescriptor(1, "Unit 1", "C++ Fundamentals", "Pointers, loops"),
+    ]
+    assert (
+        content_gap_synthesis.is_external_language_or_off_scope(
+            "So sánh pointer và reference trong C++",
+            "C++ Programming Language",
+            cpp_units,
+        )
+        is False
+    )
+    assert (
+        content_gap_synthesis.is_external_language_or_off_scope(
+            "So sánh hiệu năng C++ với Python và Go",
+            "C++ Programming Language",
+            cpp_units,
+        )
+        is True
+    )
+
+    # End-to-end check on Python class:
+    # - 1 external web fallback (Python vs Java/Rust) -> MUST BE IGNORED
+    # - 1 in-scope web fallback (RAG vs Fine-tuning in Python) -> MUST BE KEPT
+    # - 1 explicit ticket asking about Java -> KEPT as enrichment/Info with no-syllabus-update resolution
+    now = datetime.now(UTC)
+    chat = ChatSession(user_id=students[0].id, class_id=class_id, title="Comparisons")
+    db.add(chat)
+    db.flush()
+
+    for q_text in (
+        "So sánh Python với Java và Rust về quản lý bộ nhớ",
+        "So sánh RAG và Fine-tuning trong bài Unit 2 RAG Foundation bằng Python",
+    ):
+        u_msg = ChatMessage(session_id=chat.id, role="USER", content=q_text, created_at=now)
+        db.add(u_msg)
+        db.flush()
+        c_msg = ChatMessage(
+            session_id=chat.id,
+            role="ASSISTANT",
+            content="I could not find enough evidence in this class's materials to answer that.",
+            parent_message_id=u_msg.id,
+            excluded_from_context=True,
+            created_at=now,
+        )
+        db.add(c_msg)
+        db.flush()
+        w_msg = ChatMessage(
+            session_id=chat.id,
+            role="ASSISTANT",
+            content="Web answer",
+            parent_message_id=c_msg.id,
+            used_web_search=True,
+            created_at=now,
+        )
+        db.add(w_msg)
+        db.flush()
+        db.add(
+            ChatWebConsent(
+                user_id=students[0].id,
+                class_id=class_id,
+                session_id=chat.id,
+                assistant_message_id=c_msg.id,
+                web_message_id=w_msg.id,
+                scope_kind="full",
+                question=q_text,
+                query_text=q_text,
+                scope_segments=[q_text],
+                status="consumed",
+                expires_at=now,
+                consumed_at=now,
+            )
+        )
+
+    db.add(
+        Ticket(
+            class_id=class_id,
+            student_id=students[1].id,
+            question="Thầy ơi ngôn ngữ Java có dùng để làm RAG tốt hơn không?",
+            status="OPEN",
+            category=None,
+        )
+    )
+    db.commit()
+
+    resp = content_gap_service.compute_content_gap_dashboard(db, class_id, force_refresh=True)
+
+    web_issues = [i for i in resp.issues if i.source == "web_search"]
+    assert len(web_issues) == 1
+    assert "RAG" in web_issues[0].issue_title
+    assert "Java" not in web_issues[0].issue_title and "Rust" not in web_issues[0].issue_title
+
+    # Unit 2 web fallback count is 1 (the external Java/Rust query was excluded from Missing Coverage)
+    total_chart_web = sum(m.web_fallbacks for m in resp.unit_metrics)
+    assert total_chart_web == 1
+
+    # Explicit student ticket is kept as Extended Knowledge (Info) without telling teacher to update syllabus
+    ticket_issues = [i for i in resp.issues if i.source == "ticket"]
+    assert len(ticket_issues) == 1
+    assert ticket_issues[0].category_key == "enrichment"
+    assert ticket_issues[0].priority == "Info"
+    assert "no core syllabus update needed" in ticket_issues[0].proposed_resolution.lower()
+
+
+def test_generic_cross_language_and_meta_file_filters():
+    """Generic cross-language comparisons and syllabus file-listing prompts are filtered."""
+    cpp_units = [
+        content_gap_synthesis.UnitDescriptor(1, "Unit 1", "C++ Fundamentals", "Pointers, memory"),
+    ]
+    assert (
+        content_gap_synthesis.is_external_language_or_off_scope(
+            "How does memory management work in C++ compared to higher-level languages?",
+            "C++ Programming Language",
+            cpp_units,
+        )
+        is True
+    )
+    assert (
+        content_gap_synthesis.is_external_language_or_off_scope(
+            "So sánh quản lý bộ nhớ với các ngôn ngữ bậc cao khác",
+            "C++ Programming Language",
+            cpp_units,
+        )
+        is True
+    )
+    assert (
+        content_gap_synthesis.is_meta_file_inquiry(
+            "Could you explain more about the contents in 'Cpp_Programming_Syllabus.xlsx'?"
+        )
+        is True
+    )
+    assert (
+        content_gap_synthesis.is_meta_file_inquiry(
+            "How do new and delete operators work in C++?"
+        )
+        is False
+    )
+
