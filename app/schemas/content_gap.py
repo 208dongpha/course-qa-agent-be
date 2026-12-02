@@ -107,6 +107,58 @@ class ContentGapTopicReport(BaseModel):
     )
 
 
+class ContentGapUnitMetric(BaseModel):
+    """Per-unit inquiry breakdown for the Content Gap unit coverage bar chart."""
+
+    unit_number: int | None = Field(
+        default=None, description="Syllabus unit number; null for unattributed/general inquiries"
+    )
+    unit_label: str = Field(..., description="Short unit label (e.g. 'Unit 1' or 'General')")
+    unit_title: str = Field(..., description="Full unit title from the class syllabus")
+    material_answers: int = Field(default=0, description="Queries answered from uploaded course materials")
+    web_fallbacks: int = Field(default=0, description="Queries that required external web search")
+    total_queries: int = Field(default=0, description="Total queries attributed to this unit")
+
+
+class SynthesizedGapIssue(BaseModel):
+    """A distilled, English-normalized content gap issue from active tickets or web fallbacks."""
+
+    id: str = Field(..., description="Primary ticket UUID or web-cluster identifier")
+    source: Literal["ticket", "web_search"] = Field(
+        ..., description="Whether this issue originates from active student tickets or web search telemetry"
+    )
+    issue_title: str = Field(
+        ..., description="Concise, synthesized English title summarizing the core learning/material gap"
+    )
+    sample_question: str | None = Field(
+        default=None, description="Representative raw student inquiry for reference"
+    )
+    unit_number: int | None = Field(default=None, description="Matched syllabus unit number, if any")
+    unit_label: str = Field(..., description="Short unit badge label (e.g. 'Unit 2' or 'General')")
+    unit_title: str | None = Field(default=None, description="Full title of the matched syllabus unit")
+    category_key: Literal[
+        "materials",
+        "exercises",
+        "theory",
+        "debugging",
+        "telemetry",
+        "enrichment",
+        "others",
+    ] = Field(..., description="Standardized issue category key")
+    category_label: str = Field(..., description="Human-readable category label")
+    priority: Literal["High", "Medium", "Low", "Info"] = Field(..., description="Action priority")
+    priority_reason: str = Field(..., description="Explanation of how priority was determined")
+    proposed_resolution: str = Field(
+        ..., description="Concrete, tailored actionable English recommendation for the instructor"
+    )
+    ticket_count: int = Field(default=0, description="Count of active tickets clustered in this issue")
+    web_query_count: int = Field(default=0, description="Count of web-fallback queries in this issue")
+    student_count: int = Field(default=1, description="Distinct students represented in this issue")
+    ticket_ids: list[str] = Field(
+        default_factory=list, description="Active ticket UUIDs belonging to this cluster"
+    )
+
+
 class ContentGapDashboardResponse(BaseModel):
     """Complete dashboard response for Content Gap Overview and Modal dialog."""
 
@@ -119,6 +171,18 @@ class ContentGapDashboardResponse(BaseModel):
     topics: list[ContentGapTopicReport] = Field(
         default_factory=list,
         description="All analyzed course topics sorted by deficit severity",
+    )
+    unit_metrics: list[ContentGapUnitMetric] = Field(
+        default_factory=list,
+        description="Per-unit coverage and web-fallback telemetry derived from the class syllabus",
+    )
+    issues: list[SynthesizedGapIssue] = Field(
+        default_factory=list,
+        description="Synthesized English gap issues from active tickets and web search fallbacks",
+    )
+    has_real_data: bool = Field(
+        default=False,
+        description="True when the class has at least one real chat turn or active ticket",
     )
     last_updated_at: datetime = Field(..., description="Timestamp of when analytics were computed")
 
