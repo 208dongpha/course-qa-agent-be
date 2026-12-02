@@ -11,6 +11,7 @@ from app.models.attendance import (  # noqa: F401
 )
 from app.models.category import ClassCategory  # noqa: F401
 from app.models.chat import ChatMessage, ChatSession, ChatWebConsent  # noqa: F401
+from app.models.content_gap_cache import ContentGapDashboardCache  # noqa: F401
 from app.models.content_gap_digest import ContentGapDigest  # noqa: F401
 from app.models.course import Class, ClassConfig, ClassTrainer, Course, Enrollment  # noqa: F401
 from app.models.document import Document, SyllabusUnit  # noqa: F401

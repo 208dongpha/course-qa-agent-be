@@ -19,24 +19,30 @@ router = APIRouter(prefix="/api/classes/{class_id}/content-gaps", tags=["content
 @router.get("", response_model=ContentGapDashboardResponse)
 def get_content_gaps(
     class_id: uuid.UUID,
+    days: int = Query(default=30, ge=1, le=365, description="Lookback window in days (7, 30, 90)."),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ) -> ContentGapDashboardResponse:
     """Retrieve Content Gap analytics dashboard with deduplication and reason grouping."""
     _require_class_teacher(db, current_user, class_id)
-    return content_gap_service.compute_content_gap_dashboard(db, class_id, force_refresh=False)
+    return content_gap_service.compute_content_gap_dashboard(
+        db, class_id, force_refresh=False, days=days
+    )
 
 
 @router.post("/refresh", response_model=ContentGapDashboardResponse)
 def refresh_content_gaps(
     class_id: uuid.UUID,
+    days: int = Query(default=30, ge=1, le=365, description="Lookback window in days (7, 30, 90)."),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ) -> ContentGapDashboardResponse:
-    """Force recomputation of Content Gap analytics, bypassing the 30-minute cache."""
+    """Force recomputation of Content Gap analytics, bypassing L1+L2 caches."""
     _require_class_teacher(db, current_user, class_id)
-    content_gap_service.clear_dashboard_cache(class_id)
-    return content_gap_service.compute_content_gap_dashboard(db, class_id, force_refresh=True)
+    content_gap_service.clear_dashboard_cache(class_id, db=db)
+    return content_gap_service.compute_content_gap_dashboard(
+        db, class_id, force_refresh=True, days=days
+    )
 
 
 @router.get("/digest", response_model=ContentGapDigestResponse)

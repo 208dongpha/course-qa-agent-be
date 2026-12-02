@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import re
@@ -16,6 +17,7 @@ from sqlalchemy.orm import Session
 
 from app.models.category import ClassCategory
 from app.models.chat import ChatMessage, ChatSession, ChatWebConsent
+from app.models.content_gap_cache import ContentGapDashboardCache
 from app.models.course import Class, Enrollment
 from app.models.document import SyllabusUnit
 from app.models.ticket import Ticket
@@ -34,20 +36,21 @@ from app.services.llm.provider import get_llm_model
 
 logger = logging.getLogger(__name__)
 
-# In-memory cache for dashboard responses: class_id -> (cached_at, response)
-_DASHBOARD_CACHE: dict[uuid.UUID, tuple[datetime, ContentGapDashboardResponse]] = {}
-_DASHBOARD_CACHE_FINGERPRINTS: dict[uuid.UUID, tuple[Any, ...]] = {}
-_CLASS_COMPUTE_LOCKS: dict[uuid.UUID, threading.Lock] = {}
+# L1 in-memory cache for dashboard responses: (class_id, days) -> (cached_at, response)
+_DASHBOARD_CACHE: dict[tuple[uuid.UUID, int], tuple[datetime, ContentGapDashboardResponse]] = {}
+_DASHBOARD_CACHE_FINGERPRINTS: dict[tuple[uuid.UUID, int], str] = {}
+_CLASS_COMPUTE_LOCKS: dict[tuple[uuid.UUID, int], threading.Lock] = {}
 _CLASS_LOCKS_GUARD = threading.Lock()
 CACHE_TTL_SECONDS = 1800  # 30 minutes
 
 
-def _get_class_lock(class_id: uuid.UUID) -> threading.Lock:
+def _get_class_lock(class_id: uuid.UUID, days: int = 30) -> threading.Lock:
+    key = (class_id, days)
     with _CLASS_LOCKS_GUARD:
-        lock = _CLASS_COMPUTE_LOCKS.get(class_id)
+        lock = _CLASS_COMPUTE_LOCKS.get(key)
         if lock is None:
             lock = threading.Lock()
-            _CLASS_COMPUTE_LOCKS[class_id] = lock
+            _CLASS_COMPUTE_LOCKS[key] = lock
         return lock
 
 # Strict-chat refusal text; the dashboard must not count it as a material answer.
@@ -1019,8 +1022,14 @@ def _get_illustrative_preview(
     )
 
 
-def _dashboard_fingerprint(db: Session, class_id: uuid.UUID, since: datetime) -> tuple[Any, ...]:
-    """Cheap DB snapshot fingerprint so new chats or ticket state changes bust cache immediately."""
+def _dashboard_fingerprint(
+    db: Session,
+    class_id: uuid.UUID,
+    since: datetime,
+    *,
+    days: int = 30,
+) -> str:
+    """Cheap DB snapshot SHA-256 fingerprint so chats, tickets, materials, or enrollment changes bust cache immediately."""
 
     chat_count, latest_chat = (
         db.query(func.count(ChatMessage.id), func.max(ChatMessage.created_at))
@@ -1043,42 +1052,142 @@ def _dashboard_fingerprint(db: Session, class_id: uuid.UUID, since: datetime) ->
         .scalar()
         or 0
     )
-    return (
-        int(chat_count or 0),
-        latest_chat.isoformat() if latest_chat else None,
-        tuple((str(tid), status, cat) for tid, status, cat in active_tickets),
-        int(unit_count),
+    enrolled_count = (
+        db.query(func.count(Enrollment.id))
+        .filter(Enrollment.class_id == class_id, Enrollment.status == "ACTIVE")
+        .scalar()
+        or 0
     )
+    unit_materials = content_gap_synthesis.load_unit_latest_material_times(db, class_id)
+    snapshot = {
+        "schema_v": 2,
+        "days": int(days),
+        "chat_count": int(chat_count or 0),
+        "latest_chat": latest_chat.isoformat() if latest_chat else None,
+        "active_tickets": [[str(tid), status, cat] for tid, status, cat in active_tickets],
+        "unit_count": int(unit_count),
+        "enrolled_count": int(enrolled_count),
+        "unit_materials": {
+            str(u_num): ts.isoformat() for u_num, ts in sorted(unit_materials.items())
+        },
+    }
+    raw = json.dumps(snapshot, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def _read_db_cache(
+    db: Session,
+    class_id: uuid.UUID,
+    days: int,
+    fingerprint: str,
+    now: datetime,
+) -> ContentGapDashboardResponse | None:
+    """L2 persistent DB cache lookup so restarts never force redundant Gemini calls."""
+
+    try:
+        row = (
+            db.query(ContentGapDashboardCache)
+            .filter(
+                ContentGapDashboardCache.class_id == class_id,
+                ContentGapDashboardCache.window_days == days,
+            )
+            .first()
+        )
+        if row is None or row.fingerprint != fingerprint:
+            return None
+        computed_at = row.computed_at
+        if computed_at.tzinfo is None:
+            computed_at = computed_at.replace(tzinfo=UTC)
+        if (now - computed_at).total_seconds() >= CACHE_TTL_SECONDS:
+            return None
+        return ContentGapDashboardResponse.model_validate_json(row.payload_json)
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("Content gap L2 DB cache read skipped: %s", exc)
+        return None
+
+
+def _write_db_cache(
+    db: Session,
+    class_id: uuid.UUID,
+    days: int,
+    fingerprint: str,
+    response: ContentGapDashboardResponse,
+    now: datetime,
+) -> None:
+    """Upsert synthesized dashboard snapshot into persistent L2 DB cache."""
+
+    try:
+        payload = response.model_dump_json()
+        with db.begin_nested():
+            row = (
+                db.query(ContentGapDashboardCache)
+                .filter(
+                    ContentGapDashboardCache.class_id == class_id,
+                    ContentGapDashboardCache.window_days == days,
+                )
+                .first()
+            )
+            if row is None:
+                db.add(
+                    ContentGapDashboardCache(
+                        class_id=class_id,
+                        window_days=days,
+                        fingerprint=fingerprint,
+                        payload_json=payload,
+                        computed_at=now,
+                    )
+                )
+            else:
+                row.fingerprint = fingerprint
+                row.payload_json = payload
+                row.computed_at = now
+        db.commit()
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("Content gap L2 DB cache write skipped: %s", exc)
 
 
 def compute_content_gap_dashboard(
     db: Session,
     class_id: uuid.UUID,
     force_refresh: bool = False,
+    days: int = 30,
 ) -> ContentGapDashboardResponse:
-    """Compute deduplicated content gap dashboard with singleflight per-class locking (AI-91)."""
+    """Compute deduplicated content gap dashboard with L1+L2 caching and singleflight locking (AI-91)."""
+    window_days = max(1, min(365, int(days or 30)))
+    cache_key = (class_id, window_days)
     now = datetime.now(UTC)
-    thirty_days_ago = now - timedelta(days=30)
-    fingerprint = _dashboard_fingerprint(db, class_id, thirty_days_ago)
+    window_start = now - timedelta(days=window_days)
+    fingerprint = _dashboard_fingerprint(db, class_id, window_start, days=window_days)
 
-    # Fast-path cache hit (unlocked)
-    if not force_refresh and class_id in _DASHBOARD_CACHE:
-        cached_at, cached_resp = _DASHBOARD_CACHE[class_id]
-        cached_fp = _DASHBOARD_CACHE_FINGERPRINTS.get(class_id)
+    # Fast-path L1 RAM cache hit (unlocked)
+    if not force_refresh and cache_key in _DASHBOARD_CACHE:
+        cached_at, cached_resp = _DASHBOARD_CACHE[cache_key]
+        cached_fp = _DASHBOARD_CACHE_FINGERPRINTS.get(cache_key)
         if cached_fp == fingerprint and (now - cached_at).total_seconds() < CACHE_TTL_SECONDS:
             return cached_resp
 
-    # Singleflight per class: concurrent requests wait for the first computation and
-    # reuse its cached result instead of firing duplicate Gemini calls.
-    with _get_class_lock(class_id):
+    # Singleflight per (class, window): concurrent requests wait for the first computation
+    # and reuse its cached result instead of firing duplicate Gemini calls.
+    with _get_class_lock(class_id, window_days):
         now = datetime.now(UTC)
-        if not force_refresh and class_id in _DASHBOARD_CACHE:
-            cached_at, cached_resp = _DASHBOARD_CACHE[class_id]
-            cached_fp = _DASHBOARD_CACHE_FINGERPRINTS.get(class_id)
+        if not force_refresh and cache_key in _DASHBOARD_CACHE:
+            cached_at, cached_resp = _DASHBOARD_CACHE[cache_key]
+            cached_fp = _DASHBOARD_CACHE_FINGERPRINTS.get(cache_key)
             if cached_fp == fingerprint and (now - cached_at).total_seconds() < CACHE_TTL_SECONDS:
                 return cached_resp
+        if not force_refresh:
+            db_cached = _read_db_cache(db, class_id, window_days, fingerprint, now)
+            if db_cached is not None:
+                _DASHBOARD_CACHE[cache_key] = (now, db_cached)
+                _DASHBOARD_CACHE_FINGERPRINTS[cache_key] = fingerprint
+                return db_cached
         return _compute_content_gap_dashboard_uncached(
-            db, class_id, now=now, thirty_days_ago=thirty_days_ago, fingerprint=fingerprint
+            db,
+            class_id,
+            now=now,
+            window_start=window_start,
+            window_days=window_days,
+            fingerprint=fingerprint,
         )
 
 
@@ -1087,10 +1196,12 @@ def _compute_content_gap_dashboard_uncached(
     class_id: uuid.UUID,
     *,
     now: datetime,
-    thirty_days_ago: datetime,
-    fingerprint: tuple[Any, ...],
+    window_start: datetime,
+    window_days: int,
+    fingerprint: str,
 ) -> ContentGapDashboardResponse:
     """Internal uncached computation executed under the per-class singleflight lock."""
+    cache_key = (class_id, window_days)
 
     # 1. Enrolled student count
     enrolled_count = (
@@ -1121,19 +1232,21 @@ def _compute_content_gap_dashboard_uncached(
             )
         ]
 
-    # 3. Fetch past 30 days of chat messages for this class
+    # 3. Fetch chat messages in the selected lookback window for this class
     chat_rows = (
         db.query(ChatMessage, ChatSession)
         .join(ChatSession, ChatMessage.session_id == ChatSession.id)
         .filter(
             ChatSession.class_id == class_id,
-            ChatMessage.created_at >= thirty_days_ago,
+            ChatMessage.created_at >= window_start,
         )
         .order_by(ChatMessage.created_at.asc())
         .all()
     )
 
-    # If there are no real chat messages yet, still synthesize real tickets & syllabus units
+    # If there are no real chat messages in this window yet, return clean empty
+    # topic telemetry (no hardcoded C++ fake preview!) while still synthesizing
+    # real active tickets & syllabus units.
     if len(chat_rows) == 0:
         unit_metrics, synthesized_issues, has_real_data = (
             content_gap_synthesis.build_unit_metrics_and_issues(
@@ -1141,14 +1254,26 @@ def _compute_content_gap_dashboard_uncached(
                 class_id=class_id,
                 course_name=cls_name,
                 chat_turns=[],
+                enrolled_count=enrolled_count,
             )
         )
-        response = _get_illustrative_preview(class_id, categories, enrolled_count)
-        response.unit_metrics = unit_metrics
-        response.issues = synthesized_issues
-        response.has_real_data = has_real_data
-        _DASHBOARD_CACHE[class_id] = (now, response)
-        _DASHBOARD_CACHE_FINGERPRINTS[class_id] = fingerprint
+        response = ContentGapDashboardResponse(
+            class_id=class_id,
+            window_days=window_days,
+            total_web_fallbacks=0,
+            total_material_answers=0,
+            overall_coverage_rate=100.0,
+            critical_topics_count=0,
+            total_students_enrolled=enrolled_count,
+            topics=[],
+            unit_metrics=unit_metrics,
+            issues=synthesized_issues,
+            has_real_data=has_real_data,
+            last_updated_at=now,
+        )
+        _DASHBOARD_CACHE[cache_key] = (now, response)
+        _DASHBOARD_CACHE_FINGERPRINTS[cache_key] = fingerprint
+        _write_db_cache(db, class_id, window_days, fingerprint, response, now)
         return response
 
     # 4. Pair USER prompt with ASSISTANT reply
@@ -1326,11 +1451,13 @@ def _compute_content_gap_dashboard_uncached(
             class_id=class_id,
             course_name=cls_name,
             chat_turns=all_turns,
+            enrolled_count=enrolled_count,
         )
     )
 
     response = ContentGapDashboardResponse(
         class_id=class_id,
+        window_days=window_days,
         total_web_fallbacks=total_web,
         total_material_answers=total_mat,
         overall_coverage_rate=cov_rate,
@@ -1343,12 +1470,30 @@ def _compute_content_gap_dashboard_uncached(
         last_updated_at=now,
     )
 
-    _DASHBOARD_CACHE[class_id] = (now, response)
-    _DASHBOARD_CACHE_FINGERPRINTS[class_id] = fingerprint
+    _DASHBOARD_CACHE[cache_key] = (now, response)
+    _DASHBOARD_CACHE_FINGERPRINTS[cache_key] = fingerprint
+    _write_db_cache(db, class_id, window_days, fingerprint, response, now)
     return response
 
 
-def clear_dashboard_cache(class_id: uuid.UUID) -> None:
-    """Invalidate cached dashboard data for this class."""
-    _DASHBOARD_CACHE.pop(class_id, None)
-    _DASHBOARD_CACHE_FINGERPRINTS.pop(class_id, None)
+def clear_dashboard_cache(class_id: uuid.UUID, db: Session | None = None) -> None:
+    """Invalidate cached dashboard data for all windows of this class (L1 + optional L2 DB)."""
+    for key in [
+        k for k in _DASHBOARD_CACHE if k == class_id or (isinstance(k, tuple) and k[0] == class_id)
+    ]:
+        _DASHBOARD_CACHE.pop(key, None)
+    for key in [
+        k
+        for k in _DASHBOARD_CACHE_FINGERPRINTS
+        if k == class_id or (isinstance(k, tuple) and k[0] == class_id)
+    ]:
+        _DASHBOARD_CACHE_FINGERPRINTS.pop(key, None)
+    if db is not None:
+        try:
+            with db.begin_nested():
+                db.query(ContentGapDashboardCache).filter(
+                    ContentGapDashboardCache.class_id == class_id
+                ).delete(synchronize_session=False)
+            db.commit()
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("Content gap L2 DB cache delete skipped: %s", exc)

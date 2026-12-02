@@ -111,21 +111,20 @@ def test_classify_question_reason():
 
 
 def test_compute_content_gap_dashboard_returns_preview_when_empty(db):
-    """When a class has no chat sessions, returns realistic illustrative preview."""
+    """When a class has no chat sessions or tickets, returns clean empty state (no hardcoded C++ preview)."""
     test_class = db.query(Class).first()
     assert test_class is not None
 
     resp = content_gap_service.compute_content_gap_dashboard(db, test_class.id, force_refresh=True)
 
     assert resp.class_id == test_class.id
-    assert len(resp.topics) > 0
+    assert resp.window_days == 30
+    assert resp.topics == []
+    assert resp.issues == []
+    assert resp.has_real_data is False
     assert resp.total_students_enrolled == 10
-    # Top topics must have reason_groups with questions
-    crit_topic = next((t for t in resp.topics if t.status == "critical"), None)
-    assert crit_topic is not None
-    assert len(crit_topic.reason_groups) > 0
-    assert any(rg.reason_type == "missing_code" for rg in crit_topic.reason_groups)
-    assert len(crit_topic.reason_groups[0].questions) > 0
+    assert resp.total_web_fallbacks == 0
+    assert resp.total_material_answers == 0
 
 
 def test_deduplication_and_threshold_rules(db):

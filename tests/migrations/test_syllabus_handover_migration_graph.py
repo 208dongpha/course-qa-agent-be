@@ -28,7 +28,8 @@ CONTENT_GAP_DIGEST_REVISION = "0059_content_gap_digest"
 QUIZ_DIFFICULTY_REVISION = "0060_analyze_difficulty"
 GEMINI_COOLDOWN_REVISION = "0060_gemini_key_model_cooldown"
 QUIZ_GEMINI_MERGE_REVISION = "0061_merge_quiz_gemini"
-HEAD_REVISION = "0062_ticket_category"
+TICKET_CATEGORY_REVISION = "0062_ticket_category"
+HEAD_REVISION = "0063_content_gap_dashboard_cache"
 
 BASELINE_DDL = (
     'CREATE TABLE "user" (id CHAR(32) PRIMARY KEY)',
@@ -317,7 +318,9 @@ def test_graph_is_a_single_merge_head():
 
     assert script.get_heads() == [HEAD_REVISION]
     head = script.get_revision(HEAD_REVISION)
-    assert head.down_revision == QUIZ_GEMINI_MERGE_REVISION
+    assert head.down_revision == TICKET_CATEGORY_REVISION
+    ticket_category = script.get_revision(TICKET_CATEGORY_REVISION)
+    assert ticket_category.down_revision == QUIZ_GEMINI_MERGE_REVISION
     quiz_gemini_merge = script.get_revision(QUIZ_GEMINI_MERGE_REVISION)
     assert set(quiz_gemini_merge.down_revision) == {
         QUIZ_DIFFICULTY_REVISION,
