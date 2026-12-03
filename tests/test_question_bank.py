@@ -116,23 +116,14 @@ def test_question_bank_crud_and_counts(db_session: Session):
     assert q2.grading_config is not None
     assert "delete" in q2.grading_config.get("correct_answers", [])
 
-    # 3. List questions & verify statistics
+    # 3. List questions & verify pagination
     res = question_bank_service.list_bank_questions(db_session, cls.id)
     assert res.total == 2
-    assert res.counts_by_type.get("SINGLE_CHOICE") == 1
-    assert res.counts_by_type.get("FILL_IN_BLANK") == 1
-    assert res.counts_by_difficulty.get("REMEMBER") == 1
-    assert res.counts_by_difficulty.get("UNDERSTAND") == 1
+    assert len(res.items) == 2
 
-    # 4. Filter by type
-    single_res = question_bank_service.list_bank_questions(db_session, cls.id, question_type="SINGLE_CHOICE")
-    assert single_res.total == 1
-    assert single_res.items[0].question_type == "SINGLE_CHOICE"
-
-    # 5. Search text
-    search_res = question_bank_service.list_bank_questions(db_session, cls.id, search="arrow")
-    assert search_res.total == 1
-    assert search_res.items[0].id == q1.id
+    paged_res = question_bank_service.list_bank_questions(db_session, cls.id, skip=1, limit=1)
+    assert paged_res.total == 2
+    assert len(paged_res.items) == 1
 
     # 6. Update question
     update_payload = BankQuestionUpdate(

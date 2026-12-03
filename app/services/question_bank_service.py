@@ -100,16 +100,10 @@ def _to_read_dto(q: BankQuestion) -> BankQuestionRead:
 def list_bank_questions(
     db: Session,
     class_id: uuid.UUID,
-    skill_id: uuid.UUID | None = None,
-    question_type: str | None = None,
-    difficulty: str | None = None,
-    status: str | None = None,
-    source_type: str | None = None,
-    search: str | None = None,
     skip: int = 0,
     limit: int = 100,
 ) -> BankQuestionListResponse:
-    """Retrieve filtered, paginated question repository items with aggregated breakdown statistics."""
+    """Retrieve paginated question repository items for a class."""
     query = (
         select(BankQuestion)
         .where(BankQuestion.class_id == class_id)
@@ -118,49 +112,16 @@ def list_bank_questions(
             selectinload(BankQuestion.skill),
             selectinload(BankQuestion.source_document),
         )
+        .order_by(BankQuestion.updated_at.desc())
     )
-
-    if skill_id:
-        query = query.where(BankQuestion.skill_id == skill_id)
-    if question_type:
-        query = query.where(BankQuestion.question_type == question_type.upper())
-    if difficulty:
-        query = query.where(BankQuestion.difficulty == difficulty.upper())
-    if status and status.upper() != "ALL":
-        query = query.where(BankQuestion.status == status.upper())
-    if source_type:
-        query = query.where(BankQuestion.source_type == source_type.upper())
-    if search and search.strip():
-        term = f"%{search.strip()}%"
-        query = query.where(
-            BankQuestion.question.ilike(term)
-            | BankQuestion.explanation.ilike(term)
-            | BankQuestion.source_reference.ilike(term)
-        )
-
-    # Order by updated_at descending
-    query = query.order_by(BankQuestion.updated_at.desc())
 
     all_matches = list(db.scalars(query).all())
     total = len(all_matches)
     paginated_items = all_matches[skip : skip + limit]
 
-    # Calculate breakdown statistics
-    counts_by_difficulty: dict[str, int] = {}
-    counts_by_type: dict[str, int] = {}
-    counts_by_status: dict[str, int] = {}
-
-    for q in all_matches:
-        counts_by_difficulty[q.difficulty] = counts_by_difficulty.get(q.difficulty, 0) + 1
-        counts_by_type[q.question_type] = counts_by_type.get(q.question_type, 0) + 1
-        counts_by_status[q.status] = counts_by_status.get(q.status, 0) + 1
-
     return BankQuestionListResponse(
         total=total,
         items=[_to_read_dto(q) for q in paginated_items],
-        counts_by_difficulty=counts_by_difficulty,
-        counts_by_type=counts_by_type,
-        counts_by_status=counts_by_status,
     )
 
 
