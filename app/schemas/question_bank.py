@@ -149,9 +149,6 @@ class BankQuestionRead(BaseModel):
 class BankQuestionListResponse(BaseModel):
     total: int
     items: list[BankQuestionRead]
-    counts_by_difficulty: dict[str, int] = {}
-    counts_by_type: dict[str, int] = {}
-    counts_by_status: dict[str, int] = {}
 
 
 class DocumentQuestionGenRequest(BaseModel):
