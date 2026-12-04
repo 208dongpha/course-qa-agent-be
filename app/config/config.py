@@ -134,6 +134,9 @@ class Settings(BaseSettings):
     # default; set RERANKER_ENABLED=false to fall back to raw vector order.
     # See docs/design/ai-162-reranker-default-decision.md.
     reranker_enabled: bool = Field(default=True, validation_alias="RERANKER_ENABLED")
+    hybrid_search_enabled: bool = Field(
+        default=True, validation_alias="HYBRID_SEARCH_ENABLED"
+    )
     # AI-168: a fetched web page must clear this Cross Encoder relevance score
     # against the question before it may reach the answer. Pages below it are
     # dropped and the drop is logged, so an off-topic result cannot become a

@@ -1,35 +1,346 @@
 """Qdrant vector store service."""
 
 import copy
+import hashlib
 import logging
+import sys
+import tempfile
+import threading
 import uuid
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
+from pathlib import Path
 
 from langchain_core.documents import Document
 from langchain_core.embeddings import Embeddings
 from langchain_qdrant import QdrantVectorStore
 from qdrant_client import QdrantClient
+
+_REAL_QDRANT_CLIENT_TYPE = QdrantClient
 from qdrant_client.http.models import (
+    CollectionInfo,
     Distance,
     FieldCondition,
     Filter,
+    Fusion,
+    FusionQuery,
     MatchValue,
+    Modifier,
     PayloadSchemaType,
     PointStruct,
+    PointVectors,
+    Prefetch,
+    SparseVectorParams,
     VectorParams,
 )
 from tenacity import RetryError, retry, retry_if_exception, stop_after_attempt, wait_exponential
 
 from app.config.config import settings
+from app.services.ingestion.chunker import build_chunk_context
+from app.services.vector_store.bm25_sparse import (
+    BM25_VECTOR_NAME,
+    encode_bm25_document,
+    encode_bm25_query,
+)
 
 logger = logging.getLogger(__name__)
 
 DEFAULT_UPSERT_BATCH_SIZE = 64
+HYBRID_MIN_PREFETCH_LIMIT = 20
 
 # Payload fields used in filters (purge, clone, class-scoped retrieval). Qdrant
 # rejects a filtered request when the field has no index, so they are created
 # alongside the collection rather than left to whoever populated it.
 INDEXED_PAYLOAD_FIELDS = ("metadata.document_id", "metadata.class_id")
+
+_MIGRATION_THREAD_LOCK = threading.Lock()
+
+
+@contextmanager
+def _hybrid_migration_lock(collection_name: str) -> Iterator[None]:
+    """Serialize hybrid collection migrations across threads and local processes."""
+    lock_hash = hashlib.blake2b(collection_name.encode("utf-8"), digest_size=8).hexdigest()
+    lock_path = Path(tempfile.gettempdir()) / f"qdrant-hybrid-mig-{lock_hash}.lock"
+    with _MIGRATION_THREAD_LOCK:
+        try:
+            import fcntl
+        except ImportError:
+            yield
+            return
+        with lock_path.open("a+") as lock_file:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+
+
+def _collection_vector_size(info: CollectionInfo, default_size: int) -> int:
+    vectors_cfg = info.config.params.vectors
+    return int(vectors_cfg.size) if isinstance(vectors_cfg, VectorParams) else default_size
+
+
+def _restore_from_staging(
+    client: QdrantClient,
+    staging_name: str,
+    collection_name: str,
+    default_size: int,
+) -> int:
+    """Restore points from a staging collection and remove staging only after verification."""
+    staging_info = client.get_collection(staging_name)
+    if not isinstance(staging_info, CollectionInfo):
+        return 0
+    resolved_size = _collection_vector_size(staging_info, default_size)
+    staged_count = client.count(collection_name=staging_name, exact=True).count
+    if not client.collection_exists(collection_name):
+        _create_hybrid_collection(client, collection_name, resolved_size)
+    else:
+        _ensure_payload_indexes(client, collection_name)
+    restored = _copy_collection_points(client, staging_name, collection_name, add_bm25=False)
+    target_count = client.count(collection_name=collection_name, exact=True).count
+    if restored != staged_count or target_count < staged_count:
+        raise RuntimeError(
+            f"Restore verification failed for '{collection_name}': "
+            f"expected {staged_count} points, copied {restored}, target has {target_count}."
+        )
+    client.delete_collection(staging_name)
+    return restored
+
+
+def _extract_dense_vector(raw_vector: object) -> list[float] | None:
+    """Return the unnamed dense vector list from either flat or named Qdrant vector storage."""
+    if isinstance(raw_vector, dict):
+        dense = raw_vector.get("")
+        return list(dense) if isinstance(dense, list) else None
+    if isinstance(raw_vector, list):
+        return list(raw_vector)
+    return None
+
+
+def _build_point_bm25_text(payload: dict | None) -> str:
+    """Reconstruct contextual text from a stored Qdrant payload without re-parsing files."""
+    if not isinstance(payload, dict):
+        return ""
+    page_content = payload.get("page_content") or ""
+    if not isinstance(page_content, str):
+        return ""
+    metadata = payload.get("metadata")
+    if not isinstance(metadata, dict):
+        metadata = {}
+    return build_chunk_context(page_content, metadata)
+
+
+def _create_hybrid_collection(
+    client: QdrantClient,
+    collection_name: str,
+    vector_size: int,
+) -> None:
+    """Create a Qdrant collection configured for unnamed dense Cosine + BM25 sparse IDF."""
+    client.create_collection(
+        collection_name=collection_name,
+        vectors_config=VectorParams(size=vector_size, distance=Distance.COSINE),
+        sparse_vectors_config={
+            BM25_VECTOR_NAME: SparseVectorParams(modifier=Modifier.IDF),
+        },
+    )
+    _ensure_payload_indexes(client, collection_name)
+
+
+def _ensure_payload_indexes(client: QdrantClient, collection_name: str) -> None:
+    existing = set(client.get_collection(collection_name).payload_schema)
+    for field in INDEXED_PAYLOAD_FIELDS:
+        if field in existing:
+            continue
+        logger.info("Creating Qdrant payload index on '%s'", field)
+        client.create_payload_index(
+            collection_name=collection_name,
+            field_name=field,
+            field_schema=PayloadSchemaType.KEYWORD,
+            wait=True,
+        )
+
+
+def _copy_collection_points(
+    client: QdrantClient,
+    source_name: str,
+    target_name: str,
+    *,
+    add_bm25: bool,
+) -> int:
+    """Stream points in batches between collections, optionally computing BM25 sparse vectors."""
+    copied = 0
+    offset = None
+    while True:
+        points, offset = client.scroll(
+            collection_name=source_name,
+            limit=DEFAULT_UPSERT_BATCH_SIZE,
+            offset=offset,
+            with_payload=True,
+            with_vectors=True,
+        )
+        batch: list[PointStruct] = []
+        for point in points:
+            payload = copy.deepcopy(point.payload or {})
+            if add_bm25:
+                dense = _extract_dense_vector(point.vector)
+                if dense is None:
+                    continue
+                sparse = encode_bm25_document(_build_point_bm25_text(payload))
+                vector: object = (
+                    {"": dense, BM25_VECTOR_NAME: sparse} if sparse.indices else {"": dense}
+                )
+            else:
+                vector = point.vector
+            batch.append(PointStruct(id=point.id, vector=vector, payload=payload))
+        if batch:
+            client.upsert(collection_name=target_name, points=batch, wait=True)
+            copied += len(batch)
+        if offset is None:
+            break
+    return copied
+
+
+def ensure_hybrid_collection(
+    client: QdrantClient,
+    collection_name: str,
+    vector_size: int,
+    *,
+    known_exists: bool | None = None,
+) -> int:
+    """Upgrade a legacy dense-only Qdrant collection to dense+BM25 without re-embedding.
+
+    Qdrant does not permit adding a new sparse vector name to an existing collection
+    via ``update_collection``. When a real ``CollectionInfo`` lacks ``bm25``, this
+    streams existing dense vectors and payloads into a staging collection with BM25
+    sparse vectors computed locally (0 Gemini API calls), swaps cleanly, and deletes
+    the staging collection only after verifying point counts. Concurrent callers are
+    serialized and interrupted restores resume automatically from staging.
+    """
+    staging_name = f"{collection_name}__bm25_mig"
+    with _hybrid_migration_lock(collection_name):
+        exists = (
+            known_exists
+            if known_exists is not None
+            else client.collection_exists(collection_name)
+        )
+        if not exists:
+            if isinstance(client, _REAL_QDRANT_CLIENT_TYPE) and client.collection_exists(
+                staging_name
+            ):
+                logger.warning(
+                    "Recovering missing Qdrant collection '%s' from staging '%s'.",
+                    collection_name,
+                    staging_name,
+                )
+                return _restore_from_staging(client, staging_name, collection_name, vector_size)
+            return 0
+
+        info = client.get_collection(collection_name)
+        if not isinstance(info, CollectionInfo):
+            return 0
+
+        sparse_cfg = info.config.params.sparse_vectors or {}
+        if BM25_VECTOR_NAME in sparse_cfg:
+            if client.collection_exists(staging_name):
+                logger.warning(
+                    "Resuming interrupted hybrid restore for '%s' from staging '%s'.",
+                    collection_name,
+                    staging_name,
+                )
+                return _restore_from_staging(client, staging_name, collection_name, vector_size)
+            return 0
+
+        resolved_size = _collection_vector_size(info, vector_size)
+        point_count = client.count(collection_name=collection_name, exact=True).count
+        logger.info(
+            "Migrating legacy dense-only Qdrant collection '%s' (%d points) to hybrid dense+BM25.",
+            collection_name,
+            point_count,
+        )
+        if point_count == 0:
+            client.delete_collection(collection_name)
+            _create_hybrid_collection(client, collection_name, resolved_size)
+            return 0
+
+        if client.collection_exists(staging_name):
+            client.delete_collection(staging_name)
+        _create_hybrid_collection(client, staging_name, resolved_size)
+        migrated = _copy_collection_points(client, collection_name, staging_name, add_bm25=True)
+        staged_count = client.count(collection_name=staging_name, exact=True).count
+        if staged_count != migrated:
+            raise RuntimeError(
+                f"Staging verification failed for '{collection_name}': "
+                f"expected {migrated} points, got {staged_count}."
+            )
+
+        client.delete_collection(collection_name)
+        restored = _restore_from_staging(client, staging_name, collection_name, resolved_size)
+        logger.info(
+            "Completed zero-quota hybrid migration for '%s' (%d points).",
+            collection_name,
+            restored,
+        )
+        return restored
+
+
+def backfill_missing_bm25_vectors(client: QdrantClient, collection_name: str) -> int:
+    """Populate missing ``bm25`` sparse vectors on points in an already-hybrid collection."""
+    if not client.collection_exists(collection_name):
+        return 0
+    info = client.get_collection(collection_name)
+    if not isinstance(info, CollectionInfo):
+        return 0
+    if BM25_VECTOR_NAME not in (info.config.params.sparse_vectors or {}):
+        return 0
+
+    updated = 0
+    offset = None
+    while True:
+        points, offset = client.scroll(
+            collection_name=collection_name,
+            limit=DEFAULT_UPSERT_BATCH_SIZE,
+            offset=offset,
+            with_payload=True,
+            with_vectors=True,
+        )
+        updates: list[PointVectors] = []
+        for point in points:
+            if isinstance(point.vector, dict) and BM25_VECTOR_NAME in point.vector:
+                continue
+            sparse = encode_bm25_document(_build_point_bm25_text(point.payload))
+            if not sparse.indices:
+                continue
+            updates.append(PointVectors(id=point.id, vector={BM25_VECTOR_NAME: sparse}))
+        if updates:
+            client.update_vectors(collection_name=collection_name, points=updates, wait=True)
+            updated += len(updates)
+        if offset is None:
+            break
+    return updated
+
+
+def ensure_default_hybrid_collection(
+    *,
+    url: str | None = None,
+    collection_name: str | None = None,
+    api_key: str | None = None,
+    vector_size: int | None = None,
+    client: QdrantClient | None = None,
+) -> int:
+    """Startup/CLI helper to upgrade and backfill the configured Qdrant collection."""
+    if client is None and "pytest" in sys.modules:
+        return 0
+    url = url or settings.qdrant_url
+    collection_name = collection_name or settings.collection_name
+    api_key = api_key if api_key is not None else settings.qdrant_api_key
+    vector_size = vector_size or settings.vector_size
+    if not url or not collection_name:
+        return 0
+
+    qdrant = client or QdrantClient(url=url, api_key=api_key)
+    migrated = ensure_hybrid_collection(qdrant, collection_name, vector_size)
+    backfilled = backfill_missing_bm25_vectors(qdrant, collection_name)
+    return migrated + backfilled
 
 
 def _is_retryable_qdrant_error(error: BaseException) -> bool:
@@ -256,6 +567,7 @@ class QdrantStore:
         self.embeddings = embeddings
 
         # Ensure collection exists before initializing QdrantVectorStore
+        self._has_bm25 = True
         self._ensure_collection(vector_size)
 
         # Validate against the configured dimension without a provider call for dummy text.
@@ -274,31 +586,45 @@ class QdrantStore:
         )
 
     def _ensure_collection(self, vector_size: int) -> None:
-        """Create the collection if it does not exist.
+        """Create the collection if it does not exist and ensure hybrid BM25 schema.
 
         Args:
             vector_size (int): The dimension size of the vectors.
         """
         if not self.client.collection_exists(self.collection_name):
-            logger.info(
-                "Creating Qdrant collection '%s' with size %d", self.collection_name, vector_size
+            recovered = 0
+            if isinstance(self.client, _REAL_QDRANT_CLIENT_TYPE):
+                recovered = ensure_hybrid_collection(
+                    self.client, self.collection_name, vector_size, known_exists=False
+                )
+            if recovered == 0 and (
+                not isinstance(self.client, _REAL_QDRANT_CLIENT_TYPE)
+                or not self.client.collection_exists(self.collection_name)
+            ):
+                logger.info(
+                    "Creating Qdrant collection '%s' with size %d (dense + BM25 sparse)",
+                    self.collection_name,
+                    vector_size,
+                )
+                self.client.create_collection(
+                    collection_name=self.collection_name,
+                    vectors_config=VectorParams(size=vector_size, distance=Distance.COSINE),
+                    sparse_vectors_config={
+                        BM25_VECTOR_NAME: SparseVectorParams(modifier=Modifier.IDF),
+                    },
+                )
+            self._has_bm25 = True
+        else:
+            ensure_hybrid_collection(
+                self.client, self.collection_name, vector_size, known_exists=True
             )
-            self.client.create_collection(
-                collection_name=self.collection_name,
-                vectors_config=VectorParams(size=vector_size, distance=Distance.COSINE),
-            )
+            info = self.client.get_collection(self.collection_name)
+            if isinstance(info, CollectionInfo):
+                self._has_bm25 = BM25_VECTOR_NAME in (info.config.params.sparse_vectors or {})
+            else:
+                self._has_bm25 = True
 
-        existing = set(self.client.get_collection(self.collection_name).payload_schema)
-        for field in INDEXED_PAYLOAD_FIELDS:
-            if field in existing:
-                continue
-            logger.info("Creating Qdrant payload index on '%s'", field)
-            self.client.create_payload_index(
-                collection_name=self.collection_name,
-                field_name=field,
-                field_schema=PayloadSchemaType.KEYWORD,
-                wait=True,
-            )
+        _ensure_payload_indexes(self.client, self.collection_name)
 
     @retry(
         retry=retry_if_exception(_is_retryable_qdrant_error),
@@ -352,20 +678,36 @@ class QdrantStore:
         # Embed once so the embedder can apply its own provider pacing; only the
         # Qdrant upsert is batched.
         vectors = self.embeddings.embed_documents(embedding_texts)
+        sparse_vectors = (
+            [encode_bm25_document(text) for text in embedding_texts]
+            if getattr(self, "_has_bm25", True)
+            else None
+        )
         for start in range(0, len(documents), DEFAULT_UPSERT_BATCH_SIZE):
             batch_docs = documents[start : start + DEFAULT_UPSERT_BATCH_SIZE]
             batch_ids = point_ids[start : start + DEFAULT_UPSERT_BATCH_SIZE]
             batch_vectors = vectors[start : start + DEFAULT_UPSERT_BATCH_SIZE]
+            batch_sparse = (
+                sparse_vectors[start : start + DEFAULT_UPSERT_BATCH_SIZE]
+                if sparse_vectors is not None
+                else [None] * len(batch_docs)
+            )
             points = [
                 PointStruct(
                     id=p_id,
-                    vector=vec,
+                    vector=(
+                        {"": vec, BM25_VECTOR_NAME: sp}
+                        if sp is not None and sp.indices
+                        else ({"": vec} if sparse_vectors is not None else vec)
+                    ),
                     payload={
                         self.vector_store.content_payload_key: doc.page_content,
                         self.vector_store.metadata_payload_key: doc.metadata,
                     },
                 )
-                for p_id, vec, doc in zip(batch_ids, batch_vectors, batch_docs, strict=True)
+                for p_id, vec, sp, doc in zip(
+                    batch_ids, batch_vectors, batch_sparse, batch_docs, strict=True
+                )
             ]
             self._upsert_points(points)
         return [str(p_id) for p_id in point_ids]
@@ -451,6 +793,82 @@ class QdrantStore:
             f"Vector store {type(self.vector_store).__name__} does not implement "
             "similarity_search_with_score_by_vector or similarity_search_by_vector_with_score"
         )
+
+    def hybrid_search_with_score(
+        self,
+        query: str,
+        k: int | None = None,
+        *,
+        class_id: str | None = None,
+    ) -> list[tuple[Document, float]]:
+        """Run Dense + BM25 sparse hybrid search with Qdrant native RRF fusion."""
+        embedding = self.embeddings.embed_query(query)
+        return self.hybrid_search_by_vector_with_score(embedding, query, k=k, class_id=class_id)
+
+    @retry(
+        retry=retry_if_exception(_is_retryable_qdrant_error),
+        wait=wait_exponential(multiplier=1, min=2, max=10),
+        stop=stop_after_attempt(5),
+        before_sleep=lambda retry_state: logger.warning(
+            "Retrying Qdrant hybrid RRF search... Attempt %s. Error: %s",
+            retry_state.attempt_number,
+            getattr(retry_state.outcome, "exception", lambda: None)() or "unknown error",
+        ),
+    )
+    def hybrid_search_by_vector_with_score(
+        self,
+        embedding: list[float],
+        query: str,
+        k: int | None = None,
+        *,
+        class_id: str | None = None,
+    ) -> list[tuple[Document, float]]:
+        """Run class-scoped Dense + BM25 RRF fusion using a pre-computed dense vector."""
+        k = k or settings.retriever_top_k
+        sparse_query = encode_bm25_query(query)
+        if not sparse_query.indices or not getattr(self, "_has_bm25", True):
+            return self.similarity_search_by_vector_with_score(embedding, k=k, class_id=class_id)
+
+        query_filter = None
+        if class_id:
+            query_filter = Filter(
+                must=[
+                    FieldCondition(
+                        key="metadata.class_id",
+                        match=MatchValue(value=str(class_id)),
+                    )
+                ]
+            )
+        prefetch_limit = max(k * 2, HYBRID_MIN_PREFETCH_LIMIT)
+        response = self.client.query_points(
+            collection_name=self.collection_name,
+            prefetch=[
+                Prefetch(query=embedding, using="", filter=query_filter, limit=prefetch_limit),
+                Prefetch(
+                    query=sparse_query,
+                    using=BM25_VECTOR_NAME,
+                    filter=query_filter,
+                    limit=prefetch_limit,
+                ),
+            ],
+            query=FusionQuery(fusion=Fusion.RRF),
+            limit=k,
+            with_payload=True,
+        )
+        content_key = getattr(self.vector_store, "content_payload_key", "page_content")
+        metadata_key = getattr(self.vector_store, "metadata_payload_key", "metadata")
+        results: list[tuple[Document, float]] = []
+        for point in response.points:
+            payload = point.payload or {}
+            content = payload.get(content_key) or ""
+            metadata = payload.get(metadata_key) or {}
+            results.append(
+                (
+                    Document(page_content=str(content), metadata=dict(metadata)),
+                    float(point.score),
+                )
+            )
+        return results
 
     def as_retriever(self, **kwargs):
         """Get the underlying Qdrant vector store as a LangChain retriever.

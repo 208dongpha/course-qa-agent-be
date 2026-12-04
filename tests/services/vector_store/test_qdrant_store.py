@@ -393,3 +393,277 @@ def test_qdrant_validation_uses_configured_vector_size_without_embedding():
         QdrantStore(embeddings=embeddings, url="dummy", collection_name="demo", vector_size=2)
 
     embeddings.embed_documents.assert_not_called()
+
+
+def test_hybrid_search_rescues_exact_code_identifier_over_generic_dense_match():
+    """RRF combines dense + BM25 while preserving class_id filtering and clean payloads."""
+    from qdrant_client import QdrantClient
+
+    embeddings = MagicMock(spec=Embeddings)
+    # Chunk 0 (generic) has the highest cosine score with query [1.0, 0.0],
+    # Chunk 1 (exact re.sub) has lower cosine similarity, Chunk 2 is in another class.
+    embeddings.embed_documents.return_value = [
+        [0.99, 0.14],
+        [0.50, 0.86],
+        [1.00, 0.00],
+    ]
+
+    docs = [
+        Document(
+            page_content="General overview of Python string operations.",
+            metadata={"document_id": "doc-generic", "class_id": "class-1"},
+        ),
+        Document(
+            page_content="Use re.sub(pattern, repl, string) to replace regex matches.",
+            metadata={"document_id": "doc-regex", "class_id": "class-1"},
+        ),
+        Document(
+            page_content="Use re.sub(pattern, repl, string) in another class.",
+            metadata={"document_id": "doc-other", "class_id": "class-2"},
+        ),
+    ]
+    embedding_texts = [
+        "Section: Strings\nGeneral overview of Python string operations.",
+        "Section: Regex > re.sub\nUse re.sub(pattern, repl, string) to replace regex matches.",
+        "Section: Regex > re.sub\nUse re.sub(pattern, repl, string) in another class.",
+    ]
+
+    with closing(QdrantClient(":memory:")) as client, patch(
+        "app.services.vector_store.qdrant_store.QdrantClient", return_value=client
+    ):
+        store = QdrantStore(embeddings=embeddings, url="dummy", collection_name="hybrid_demo", vector_size=2)
+        store.add_documents(docs, embedding_texts=embedding_texts)
+
+        results = store.hybrid_search_by_vector_with_score(
+            [1.0, 0.0],
+            "What does re.sub do?",
+            k=3,
+            class_id="class-1",
+        )
+
+    assert len(results) == 2
+    assert results[0][0].metadata["document_id"] == "doc-regex"
+    assert results[0][0].page_content == "Use re.sub(pattern, repl, string) to replace regex matches."
+    assert all(doc.metadata["class_id"] == "class-1" for doc, _ in results)
+
+
+def test_legacy_dense_only_collection_migrates_to_hybrid_without_reembedding():
+    """Existing dense-only Qdrant collections gain BM25 sparse vectors with 0 Gemini calls."""
+    import uuid
+
+    from qdrant_client import QdrantClient
+    from qdrant_client.http.models import Distance, PointStruct, VectorParams
+
+    client = QdrantClient(":memory:")
+    client.create_collection(
+        collection_name="legacy_col",
+        vectors_config=VectorParams(size=2, distance=Distance.COSINE),
+    )
+    client.upsert(
+        collection_name="legacy_col",
+        points=[
+            PointStruct(
+                id=uuid.uuid4().hex,
+                vector=[0.99, 0.14],
+                payload={
+                    "page_content": "Introduction to Python variables and types.",
+                    "metadata": {"document_id": "doc-1", "class_id": "class-1"},
+                },
+            ),
+            PointStruct(
+                id=uuid.uuid4().hex,
+                vector=[0.40, 0.91],
+                payload={
+                    "page_content": "The collections.defaultdict class supplies missing keys.",
+                    "metadata": {
+                        "document_id": "doc-2",
+                        "class_id": "class-1",
+                        "section_path": "Dictionaries > defaultdict",
+                    },
+                },
+            ),
+        ],
+    )
+
+    embeddings = MagicMock(spec=Embeddings)
+    with closing(client), patch(
+        "app.services.vector_store.qdrant_store.QdrantClient", return_value=client
+    ):
+        store = QdrantStore(embeddings=embeddings, url="dummy", collection_name="legacy_col", vector_size=2)
+        info = client.get_collection("legacy_col")
+        assert "bm25" in (info.config.params.sparse_vectors or {})
+        assert client.count(collection_name="legacy_col", exact=True).count == 2
+
+        results = store.hybrid_search_by_vector_with_score(
+            [1.0, 0.0],
+            "collections.defaultdict",
+            k=2,
+            class_id="class-1",
+        )
+
+    embeddings.embed_documents.assert_not_called()
+    assert results[0][0].metadata["document_id"] == "doc-2"
+
+
+def test_hybrid_search_falls_back_to_dense_when_query_has_no_bm25_tokens():
+    """A punctuation-only query delegates cleanly to dense vector search."""
+    embeddings = MagicMock(spec=Embeddings)
+    with (
+        patch("app.services.vector_store.qdrant_store.QdrantClient") as mock_qdrant_client,
+        patch("app.services.vector_store.qdrant_store.QdrantVectorStore") as mock_vector_store,
+    ):
+        mock_qdrant_client.return_value.collection_exists.return_value = True
+        expected = [(Document(page_content="dense hit"), 0.81)]
+        mock_vector_store.return_value.similarity_search_with_score_by_vector.return_value = expected
+
+        store = QdrantStore(embeddings=embeddings, url="dummy", collection_name="dummy")
+        results = store.hybrid_search_by_vector_with_score([0.1, 0.2], "??? ---", k=3, class_id="c1")
+
+    assert results == expected
+    mock_qdrant_client.return_value.query_points.assert_not_called()
+
+
+def test_ensure_hybrid_collection_recovers_after_mid_restore_crash():
+    """Crash after recreating empty/partial target collection must recover from staging."""
+    import uuid
+
+    from qdrant_client import QdrantClient
+    from qdrant_client.http.models import (
+        Distance,
+        Modifier,
+        PointStruct,
+        SparseVectorParams,
+        VectorParams,
+    )
+
+    from app.services.vector_store.bm25_sparse import BM25_VECTOR_NAME, encode_bm25_document
+
+    client = QdrantClient(":memory:")
+    staging_name = "crashed_col__bm25_mig"
+    client.create_collection(
+        collection_name=staging_name,
+        vectors_config=VectorParams(size=4, distance=Distance.COSINE),
+        sparse_vectors_config={BM25_VECTOR_NAME: SparseVectorParams(modifier=Modifier.IDF)},
+    )
+    pts = [
+        PointStruct(
+            id=uuid.uuid4().hex,
+            vector={"": [0.1, 0.2, 0.3, 0.4], BM25_VECTOR_NAME: encode_bm25_document("first chunk")},
+            payload={"page_content": "first chunk", "metadata": {"document_id": "d1", "class_id": "c1"}},
+        ),
+        PointStruct(
+            id=uuid.uuid4().hex,
+            vector={"": [0.4, 0.3, 0.2, 0.1], BM25_VECTOR_NAME: encode_bm25_document("second chunk")},
+            payload={"page_content": "second chunk", "metadata": {"document_id": "d2", "class_id": "c1"}},
+        ),
+    ]
+    client.upsert(collection_name=staging_name, points=pts)
+
+    # Simulate crash right after empty target hybrid collection was recreated
+    client.create_collection(
+        collection_name="crashed_col",
+        vectors_config=VectorParams(size=4, distance=Distance.COSINE),
+        sparse_vectors_config={BM25_VECTOR_NAME: SparseVectorParams(modifier=Modifier.IDF)},
+    )
+
+    embeddings = MagicMock(spec=Embeddings)
+    with closing(client), patch(
+        "app.services.vector_store.qdrant_store.QdrantClient", return_value=client
+    ):
+        QdrantStore(embeddings=embeddings, url="dummy", collection_name="crashed_col", vector_size=4)
+        assert client.count(collection_name="crashed_col", exact=True).count == 2
+        assert not client.collection_exists(staging_name)
+
+
+def test_qdrant_store_init_recovers_missing_target_from_staging_with_staging_size():
+    """If target was deleted before crash, QdrantStore init restores from staging instead of creating empty."""
+    import uuid
+
+    from qdrant_client import QdrantClient
+    from qdrant_client.http.models import (
+        Distance,
+        Modifier,
+        PointStruct,
+        SparseVectorParams,
+        VectorParams,
+    )
+
+    from app.services.vector_store.bm25_sparse import BM25_VECTOR_NAME, encode_bm25_document
+
+    client = QdrantClient(":memory:")
+    staging_name = "deleted_col__bm25_mig"
+    client.create_collection(
+        collection_name=staging_name,
+        vectors_config=VectorParams(size=4, distance=Distance.COSINE),
+        sparse_vectors_config={BM25_VECTOR_NAME: SparseVectorParams(modifier=Modifier.IDF)},
+    )
+    client.upsert(
+        collection_name=staging_name,
+        points=[
+            PointStruct(
+                id=uuid.uuid4().hex,
+                vector={"": [0.1, 0.2, 0.3, 0.4], BM25_VECTOR_NAME: encode_bm25_document("surviving chunk")},
+                payload={"page_content": "surviving chunk", "metadata": {"document_id": "d1", "class_id": "c1"}},
+            )
+        ],
+    )
+
+    embeddings = MagicMock(spec=Embeddings)
+    with closing(client), patch(
+        "app.services.vector_store.qdrant_store.QdrantClient", return_value=client
+    ):
+        QdrantStore(embeddings=embeddings, url="dummy", collection_name="deleted_col", vector_size=4)
+        assert client.count(collection_name="deleted_col", exact=True).count == 1
+        assert not client.collection_exists(staging_name)
+
+
+def test_ensure_hybrid_collection_serializes_concurrent_migrations():
+    """Concurrent migration attempts must not delete each other's staging collection."""
+    import threading
+    import time
+    import uuid
+
+    from qdrant_client import QdrantClient
+    from qdrant_client.http.models import Distance, PointStruct, VectorParams
+
+    from app.services.vector_store import qdrant_store
+
+    client = QdrantClient(":memory:")
+    client.create_collection(
+        collection_name="race_col",
+        vectors_config=VectorParams(size=2, distance=Distance.COSINE),
+    )
+    client.upsert(
+        collection_name="race_col",
+        points=[
+            PointStruct(
+                id=uuid.uuid4().hex,
+                vector=[0.9, 0.1],
+                payload={"page_content": "thread safe migration", "metadata": {"document_id": "d1", "class_id": "c1"}},
+            )
+        ],
+    )
+
+    real_copy = qdrant_store._copy_collection_points
+    errors: list[BaseException] = []
+
+    def slow_copy(*args, **kwargs):
+        time.sleep(0.05)
+        return real_copy(*args, **kwargs)
+
+    def worker():
+        try:
+            qdrant_store.ensure_hybrid_collection(client, "race_col", 2)
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    with closing(client), patch.object(qdrant_store, "_copy_collection_points", side_effect=slow_copy):
+        t1 = threading.Thread(target=worker)
+        t2 = threading.Thread(target=worker)
+        t1.start()
+        t2.start()
+        t1.join()
+        t2.join()
+        assert not errors
+        assert client.count(collection_name="race_col", exact=True).count == 1
+        assert not client.collection_exists("race_col__bm25_mig")
