@@ -165,10 +165,14 @@ def retrieve_for_chat(
             )
 
         top_candidate_score = candidates[0].score
-        # Fail-fast optimization: if the best candidate is already below the lower
-        # threshold, exit immediately as unrelated without running the heavy
-        # PyTorch Cross-Encoder transformer model on CPU.
-        if top_candidate_score is not None and top_candidate_score < threshold_low:
+        # Fail-fast optimization: only applies to raw cosine similarity scores.
+        # Hybrid RRF scores are rank-based (e.g. 0.333 for a BM25-only hit) and
+        # must always pass through the Cross-Encoder for [0, 1] calibration.
+        if (
+            candidates[0].score_kind == "cosine"
+            and top_candidate_score is not None
+            and top_candidate_score < threshold_low
+        ):
             return RetrievalDecision(
                 question=question,
                 class_id=str(class_id),
@@ -189,7 +193,14 @@ def retrieve_for_chat(
                 for c in ranked_candidates:
                     en_score = en_scores.get(c.content, 0.0)
                     best_score = max(c.score, en_score)
-                    combined.append(ScoredChunk(content=c.content, score=best_score, metadata=c.metadata))
+                    combined.append(
+                        ScoredChunk(
+                            content=c.content,
+                            score=best_score,
+                            metadata=c.metadata,
+                            score_kind="rerank",
+                        )
+                    )
                 ranked_candidates = sorted(combined, key=lambda item: item.score, reverse=True)
             except Exception:
                 logger.warning("English rerank expansion failed; proceeding with base reranked chunks.", exc_info=True)

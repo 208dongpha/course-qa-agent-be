@@ -164,6 +164,7 @@ def rerank_all(
             content=chunk.content,
             score=_sigmoid(logit),
             metadata=chunk.metadata,
+            score_kind="rerank",
         )
         for chunk, logit in ranked
     ]

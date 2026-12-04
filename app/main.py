@@ -78,6 +78,17 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
         await asyncio.to_thread(reranker_service.warm_up)
     except Exception:
         logger.warning("Cross Encoder warm-up failed; will load on demand.", exc_info=True)
+    if settings.hybrid_search_enabled:
+        try:
+            from app.services.vector_store.qdrant_store import ensure_default_hybrid_collection
+
+            migrated = await asyncio.to_thread(ensure_default_hybrid_collection)
+            if migrated:
+                logger.info("Hybrid BM25 collection check migrated/backfilled %d point(s).", migrated)
+        except Exception:
+            logger.warning(
+                "Qdrant hybrid BM25 check skipped at startup; will run on demand.", exc_info=True
+            )
     expiration_task = asyncio.create_task(_expire_tickets_periodically())
     digest_task = (
         asyncio.create_task(_generate_content_gap_digests_periodically())

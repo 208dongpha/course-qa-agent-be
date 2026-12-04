@@ -101,6 +101,19 @@ This is a deployment-level switch, not a per-class admin setting: the reranker
 is a process-wide model, and a per-class toggle would make the same question
 route differently depending on which class asked it.
 
+## Interaction with Hybrid BM25 Search (`HYBRID_SEARCH_ENABLED`)
+
+Hybrid Dense + Qdrant BM25 RRF retrieval is enabled by default (`HYBRID_SEARCH_ENABLED=true`)
+and depends on the Cross Encoder for final `[0, 1]` score calibration:
+
+- When both `HYBRID_SEARCH_ENABLED=true` and `RERANKER_ENABLED=true` (default), `retrieve_class_chunks`
+  fuses Dense and BM25 candidates via Qdrant RRF (`score_kind="rrf"`) and passes them straight to
+  `rerank_chunks` (skipping the cosine-only pre-rerank bypass) so BM25-rescued exact-keyword hits
+  are scored by the Cross Encoder.
+- When `RERANKER_ENABLED=false`, `retrieve_class_chunks` and `eval/retrieval/run_eval.py`
+  automatically fall back to dense cosine search (`score_kind="cosine"`) so raw cosine order and
+  scale are preserved without mixing rank-fusion scores into threshold comparisons.
+
 ## Known limitation
 
 The 26.7% false "not found" rate is unchanged from AI-161 and is not addressed

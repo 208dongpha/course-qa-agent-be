@@ -273,3 +273,8 @@ def test_end_to_end_run_compares_reranker_on_and_off(harness, tmp_path, capsys):
     assert len(pairs) == 1
     assert pairs[0]["p50_ms_on"] >= 0.0
     assert pairs[0]["p95_ms_on"] >= pairs[0]["p50_ms_on"]
+
+
+def test_parse_args_supports_hybrid_flag(harness):
+    assert harness.parse_args([]).hybrid == "on"
+    assert harness.parse_args(["--hybrid", "off"]).hybrid == "off"

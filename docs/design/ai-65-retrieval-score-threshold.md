@@ -19,8 +19,8 @@ An administrator can inspect and adjust both thresholds ($T_{high}$ and $T_{low}
 | Decision | Rationale |
 |---|---|
 | 3-Tier Routing Decision in `app/services/rag_service.py` | Formulates the decision boundary based on dual thresholds: $T_{high}$ (`retrieval_threshold`, default `0.45` since AI-161) and $T_{low}$ (`unrelated_threshold`, default `0.45`). AI-161 measured the default on a fixed eval set; see `docs/design/ai-161-retrieval-parameter-tuning.md`. |
-| Fail-Fast CPU Bypass in `app/services/chat_retrieval_service.py` | If the maximum cosine candidate returned by Qdrant is already below $T_{low}$, Cross-Encoder reranking is skipped completely, cutting off-topic query latency from 5–6s to < 0.2s. |
-| Preserving Cosine Similarity in `app/services/reranker_service.py` | Cross-Encoder reorders chunk candidates for optimal contextual generation, but the original normalized cosine similarity score $[0.0, 1.0]$ is preserved on `chunk.score` for consistent threshold evaluation. |
+| Fail-Fast CPU Bypass in `app/services/chat_retrieval_service.py` | Applies when `candidates[0].score_kind == "cosine"` (dense-only retrieval): if the top cosine score is below $T_{low}$, Cross-Encoder reranking is skipped. Under default Hybrid RRF (`HYBRID_SEARCH_ENABLED=true`, `score_kind == "rrf"`), candidates always reach the Cross-Encoder so BM25-rescued exact-keyword hits are not dropped on rank-fusion scores before calibration. |
+| Calibrated Scoring in `app/services/reranker_service.py` | Cross-Encoder reorders candidate chunks (from either Hybrid RRF or dense retrieval) and calibrates `chunk.score` via sigmoid into $[0.0, 1.0]$ (`score_kind="rerank"`) for consistent threshold evaluation against $T_{high}$ and $T_{low}$. |
 | Dual Threshold Persistence in `system_configs` | Both `retrieval_threshold` and `unrelated_threshold` are persisted in the database, overriding defaults dynamically on the next student question without server restarts. |
 | Interactive Test Sandbox API (`POST /api/admin/retrieval-config/test`) | Allows administrators to run test queries against a target class and view real-time scores, matched document titles, excerpts, and the resulting routing decision. |
 
@@ -97,11 +97,11 @@ Runs a test query against indexed class documents to test threshold sensitivity.
 
 | Component | Function | Description |
 |---|---|---|
-| `rag_service.py` | `decide_source()` | Evaluates candidate chunks against $T_{high}$ and $T_{low}$, returning `RetrievalDecision`. |
+| `rag_service.py` | `decide_source()` | Evaluates dense cosine candidate chunks (`hybrid=False`) against $T_{high}$ and $T_{low}$, returning `RetrievalDecision`. |
 | `rag_service.py` | `get_unrelated_threshold()` | Retrieves persisted lower threshold or falls back to `0.45`. |
 | `rag_service.py` | `save_retrieval_threshold()` | Persists both `threshold` and `unrelated_threshold` to `system_configs`. |
-| `chat_retrieval_service.py` | `retrieve_chat_chunks()` | Implements early fail-fast bypass before Cross-Encoder transformer model. |
-| `reranker_service.py` | `rerank()` | Reranks candidates while preserving original embedding cosine score on `chunk.score`. |
+| `chat_retrieval_service.py` | `retrieve_for_chat()` | Runs Hybrid RRF (default) or dense candidate retrieval, applies cosine-only fail-fast bypass when `score_kind == "cosine"`, and invokes Cross-Encoder reranking before threshold routing. |
+| `reranker_service.py` | `rerank_all()` / `rerank_chunks()` | Reranks candidates and calibrates `chunk.score` into $[0.0, 1.0]$ via sigmoid (`score_kind="rerank"`). |
 
 ## Acceptance Criteria Status
 
