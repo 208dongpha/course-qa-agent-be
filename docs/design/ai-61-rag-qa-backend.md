@@ -32,14 +32,17 @@ Class scope check against the class name and description (Gemini by default)
   ▼
 Resolve follow-up question using bounded conversation history (when applicable)
   ▼
-Retrieve up to 10 candidate passages from Qdrant
-  ├─ filter by class_id
+Retrieve up to RERANK_CANDIDATES (15) candidate passages from Qdrant
+  ├─ default: Hybrid Dense + BM25 Sparse Prefetch fused via Qdrant RRF (`HYBRID_SEARCH_ENABLED=true`, `score_kind="rrf"`)
+  ├─ fallback (when hybrid or reranker disabled): Dense cosine search (`score_kind="cosine"`)
+  ├─ filter by class_id on both branches
   └─ keep passages belonging to indexed, live documents
   ▼
-If best cosine score < T_low (default 0.45), skip Cross Encoder and return no-evidence response
+If `score_kind == "cosine"` and best score < T_low (default 0.45), skip Cross Encoder and return no-evidence response
+  (Hybrid RRF candidates always proceed to Cross Encoder so BM25-rescued exact hits are calibrated)
   ▼
-Cross Encoder reranks candidates and keeps the top 3 by default (`RERANK_TOP_K`)
-  ├─ score >= T_high (DB `retrieval_threshold`, currently 0.7; code default 0.80) → answer from class documents
+Cross Encoder reranks candidates into calibrated [0, 1] sigmoid scores (`score_kind="rerank"`) and keeps top `RERANK_TOP_K` (6) + sibling/adjacent continuations
+  ├─ score >= T_high (default 0.45, DB `retrieval_threshold`) → answer from class documents
   ├─ T_low <= score < T_high → search the Internet with SerpApi
   └─ no candidates / score < T_low → return no-evidence response
   ▼
@@ -60,13 +63,13 @@ A transient Gemini `503 UNAVAILABLE` or `504 DEADLINE_EXCEEDED` must not disable
 
 ## Retrieval and reranking
 
-1. `retrieve_class_chunks()` performs scored vector search with the requested `class_id` filter.
+1. `retrieve_class_chunks()` runs class-scoped retrieval filtered by `metadata.class_id`. When `HYBRID_SEARCH_ENABLED=true` (default) and `RERANKER_ENABLED=true`, it executes Qdrant native Hybrid Search (`hybrid_search_by_vector_with_score`) combining Dense Cosine and BM25 Sparse (`Modifier.IDF`) prefetches via Reciprocal Rank Fusion (`Fusion.RRF`, `score_kind="rrf"`). When either toggle is disabled, it falls back to dense cosine search (`score_kind="cosine"`).
 2. The retrieval service applies the document lifecycle guard so deleted or replaced documents cannot be used as evidence.
-3. If the best vector score is below the lower threshold, the service skips Cross Encoder inference and returns the no-evidence route.
-4. Otherwise, the Cross Encoder evaluates each question/passage pair and orders the candidates by its output logits; the three highest-ranked passages are retained by default (`RERANK_TOP_K` can override this value).
-5. The retained passages keep their original vector similarity scores. The highest retained vector score is compared with the configured high and low thresholds to select the source route.
+3. For dense-only candidates (`score_kind="cosine"`), if the best score is below the lower threshold, the service skips Cross Encoder inference and returns the no-evidence route. For hybrid RRF candidates (`score_kind="rrf"`), this pre-rerank bypass is skipped because RRF scores are rank-based rather than calibrated probabilities, ensuring BM25-rescued exact-keyword matches reach the Cross Encoder.
+4. The Cross Encoder evaluates each question/passage pair, orders candidates by its output logits, and calibrates `chunk.score` via sigmoid into `[0, 1]` (`score_kind="rerank"`); `RERANK_TOP_K` (default 6) passages plus bounded sibling/adjacent continuations are retained.
+5. The highest retained calibrated score is compared with the configured high and low thresholds (`T_high`, `T_low`, default `0.45`) to select the source route.
 
-The current constants are 10 retrieval candidates, three retained passages by default (`RERANK_TOP_K`), and a maximum model sequence length of 512 tokens. The model is configured by `RERANKER_MODEL`, defaulting to `cross-encoder/mmarco-mMiniLMv2-L12-H384-v1`. It is loaded lazily once per backend process, runs on CUDA when available and otherwise on CPU, and is set to evaluation mode. Docker stores the Hugging Face cache in the `reranker_cache` volume mounted at `/app/model-cache`. Cross Encoder logits rank passages; they are not the threshold score.
+The current constants are `RERANK_CANDIDATES=15`, `RERANK_TOP_K=6`, and a maximum model sequence length of 512 tokens. The model is configured by `RERANKER_MODEL`, defaulting to `cross-encoder/mmarco-mMiniLMv2-L12-H384-v1`. It is loaded lazily once per backend process, runs on CUDA when available and otherwise on CPU, and is set to evaluation mode. Docker stores the Hugging Face cache in the `reranker_cache` volume mounted at `/app/model-cache`.
 
 ## API
 
@@ -132,9 +135,9 @@ When there are no valid citations, the service skips answer generation. Retrieva
 | Pre-retrieval class scope gate | `app/services/decision_service.py`, key pools via `app/services/gemini_key_service.py`, `GEMINI_API_KEY` fallback in `app/config/config.py` |
 | Scope decision prompt | `app/config/prompts/class_scope.yaml` (`class-scope-prompt`) |
 | Scope decision configuration | `DECISION_*` settings in `app/config/config.py` and `.env.example` |
-| Qdrant retrieval and live-document guard | `app/services/rag_service.py` and `app/services/vector_store/qdrant_store.py` |
+| Qdrant hybrid BM25 + dense retrieval and live-document guard | `app/services/rag_service.py`, `app/services/vector_store/qdrant_store.py`, `app/services/vector_store/bm25_sparse.py` |
 | Prompt contract | `app/config/prompts/answer_course.yaml` (`answer-course-prompt`) |
-| Reranker model configuration | `app/config/config.py`, `.env.example` |
+| Hybrid search & reranker configuration | `HYBRID_SEARCH_ENABLED`, `RERANKER_ENABLED`, `RERANKER_MODEL` in `app/config/config.py`, `.env.example` |
 | Chat timeout | `CHAT_TIMEOUT_SECONDS` in `app/config/config.py` |
 | Persistent model download cache | `docker-compose.yml` (`reranker_cache`) |
 
