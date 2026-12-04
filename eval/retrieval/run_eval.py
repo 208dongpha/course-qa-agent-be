@@ -217,6 +217,7 @@ def retrieve(
     candidates: int,
     rerank_top_k: int,
     rerank: bool = True,
+    hybrid: bool | None = None,
 ) -> list[RankedChunk]:
     """Run the production retrieval + rerank path for one question.
 
@@ -224,18 +225,28 @@ def retrieve(
     skipped and the vector-store order and cosine scores are kept (AI-162).
     """
 
+    from app.config import settings
     from app.services import rag_service
     from app.services.reranker_service import rerank_all
 
     query_vector = embedder.embed_query(question)
-    pairs = store.similarity_search_by_vector_with_score(
-        query_vector, k=candidates, class_id=CLASS_ID
-    )
+    use_hybrid = (settings.hybrid_search_enabled and rerank) if hybrid is None else hybrid
+    score_kind = "cosine"
+    if use_hybrid and hasattr(store, "hybrid_search_by_vector_with_score"):
+        pairs = store.hybrid_search_by_vector_with_score(
+            query_vector, question, k=candidates, class_id=CLASS_ID
+        )
+        score_kind = "rrf"
+    else:
+        pairs = store.similarity_search_by_vector_with_score(
+            query_vector, k=candidates, class_id=CLASS_ID
+        )
     scored = [
         rag_service.ScoredChunk(
             content=document.page_content,
             score=float(score),
             metadata=dict(document.metadata or {}),
+            score_kind=score_kind,
         )
         for document, score in pairs
     ]
@@ -566,6 +577,12 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         default="on",
         help="Run with the Cross Encoder on, off, or both (AI-162 comparison).",
     )
+    parser.add_argument(
+        "--hybrid",
+        choices=("on", "off"),
+        default="on",
+        help="Use Dense + Qdrant BM25 RRF hybrid search when reranking (default: on).",
+    )
     parser.add_argument("--report", type=Path, default=DEFAULT_REPORT)
     parser.add_argument("--json", type=Path, default=None, help="Optional machine-readable output.")
     parser.add_argument(
@@ -612,6 +629,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                         candidates=args.candidates,
                         rerank_top_k=max(args.rerank_top_k, max(args.top_ks)),
                         rerank=_rerank,
+                        hybrid=(args.hybrid == "on") and _rerank,
                     )
                     _cache[question] = (ranked, (time.perf_counter() - started) * 1000.0)
                 return _cache[question]

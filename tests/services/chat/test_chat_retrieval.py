@@ -317,3 +317,76 @@ def test_retrieval_returns_early_on_empty_or_whitespace_question(monkeypatch) ->
     assert decision.top_score is None
 
 
+def test_rrf_candidate_bypasses_cosine_fail_fast_and_reaches_cross_encoder(
+    monkeypatch,
+) -> None:
+    """BM25-rescued RRF candidates (< unrelated_threshold) must reach Cross-Encoder."""
+    rrf_candidate = rag_service.ScoredChunk(
+        content="Use re.sub(pattern, repl, string) to substitute regex matches.",
+        score=0.3333,
+        metadata={"document_id": "doc-regex", "file_name": "regex.pdf", "page_number": 3},
+        score_kind="rrf",
+    )
+    rerank_called = False
+
+    def fake_rerank(question, chunks, *, top_k=None):
+        nonlocal rerank_called
+        rerank_called = True
+        return [
+            rag_service.ScoredChunk(
+                content=chunks[0].content,
+                score=0.91,
+                metadata=chunks[0].metadata,
+                score_kind="rerank",
+            )
+        ]
+
+    monkeypatch.setattr(rag_service, "retrieve_class_chunks", lambda *a, **k: [rrf_candidate])
+    monkeypatch.setattr(rag_service, "get_retrieval_threshold", lambda db: 0.45)
+    monkeypatch.setattr(rag_service, "get_unrelated_threshold", lambda db: 0.45)
+    monkeypatch.setattr(chat_retrieval_service, "rerank_chunks", fake_rerank)
+
+    decision = chat_retrieval_service.retrieve_for_chat(
+        object(), question="What does re.sub do?", class_id="class-a"
+    )
+
+    assert rerank_called is True
+    assert decision.source == rag_service.SOURCE_CURRICULUM
+    assert decision.top_score == pytest.approx(0.91)
+    assert len(decision.chunks) == 1
+
+
+def test_rrf_off_topic_candidate_is_still_rejected_after_cross_encoder(
+    monkeypatch,
+) -> None:
+    """An off-topic RRF hit (score 0.5) is still rejected once Cross-Encoder scores it low."""
+    rrf_candidate = rag_service.ScoredChunk(
+        content="Python lists are mutable sequences.",
+        score=0.5,
+        metadata={"document_id": "doc-1", "file_name": "lists.pdf", "page_number": 1},
+        score_kind="rrf",
+    )
+
+    def fake_rerank(question, chunks, *, top_k=None):
+        return [
+            rag_service.ScoredChunk(
+                content=chunks[0].content,
+                score=0.02,
+                metadata=chunks[0].metadata,
+                score_kind="rerank",
+            )
+        ]
+
+    monkeypatch.setattr(rag_service, "retrieve_class_chunks", lambda *a, **k: [rrf_candidate])
+    monkeypatch.setattr(rag_service, "get_retrieval_threshold", lambda db: 0.45)
+    monkeypatch.setattr(rag_service, "get_unrelated_threshold", lambda db: 0.45)
+    monkeypatch.setattr(chat_retrieval_service, "rerank_chunks", fake_rerank)
+
+    decision = chat_retrieval_service.retrieve_for_chat(
+        object(), question="What is the capital of France?", class_id="class-a"
+    )
+
+    assert decision.source == rag_service.SOURCE_UNRELATED
+    assert decision.top_score == pytest.approx(0.02)
+
+

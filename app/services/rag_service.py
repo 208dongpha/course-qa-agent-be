@@ -24,7 +24,7 @@ import threading
 import uuid
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
-from typing import Any, Protocol
+from typing import Any, Literal, Protocol
 
 import httpx
 from langchain_core.documents import Document
@@ -94,6 +94,7 @@ class ScoredChunk:
     content: str
     score: float
     metadata: dict[str, Any] = field(default_factory=dict)
+    score_kind: Literal["cosine", "rrf", "rerank"] = "cosine"
 
     @property
     def document_id(self) -> str:
@@ -306,6 +307,7 @@ def retrieve_class_chunks(
     store: VectorStore | None = None,
     top_k: int | None = None,
     query_vector: list[float] | None = None,
+    hybrid: bool | None = None,
 ) -> list[ScoredChunk]:
     """Retrieve the top-k chunks of one class (AC-01) and drop dead documents.
 
@@ -313,20 +315,49 @@ def retrieve_class_chunks(
     ``document_service.build_qdrant_payload``, so another class can never leak
     into an answer. AI-39's guard then removes chunks whose document was
     deleted or replaced before answer generation (AC-02 defense in depth).
+    When ``HYBRID_SEARCH_ENABLED`` and ``RERANKER_ENABLED`` are both active,
+    Qdrant runs native Dense + BM25 RRF fusion and tags chunks with
+    ``score_kind="rrf"``; otherwise dense cosine search is used.
     """
 
     class_key = str(class_id)
     vector_store = store or default_vector_store(db)
-    if query_vector is not None and hasattr(vector_store, 'similarity_search_by_vector_with_score'):
+    resolved_k = top_k or settings.retriever_top_k
+    use_hybrid = (
+        settings.hybrid_search_enabled and settings.reranker_enabled
+        if hybrid is None
+        else hybrid
+    )
+    score_kind: Literal["cosine", "rrf"] = "cosine"
+    if (
+        use_hybrid
+        and query_vector is not None
+        and hasattr(vector_store, "hybrid_search_by_vector_with_score")
+    ):
+        pairs = vector_store.hybrid_search_by_vector_with_score(
+            query_vector,
+            question,
+            k=resolved_k,
+            class_id=class_key,
+        )
+        score_kind = "rrf"
+    elif use_hybrid and hasattr(vector_store, "hybrid_search_with_score"):
+        pairs = vector_store.hybrid_search_with_score(
+            question,
+            k=resolved_k,
+            class_id=class_key,
+        )
+        score_kind = "rrf"
+    elif query_vector is not None and hasattr(vector_store, "similarity_search_by_vector_with_score"):
         pairs = vector_store.similarity_search_by_vector_with_score(
             query_vector,
-            k=top_k or settings.retriever_top_k,
+            k=resolved_k,
             class_id=class_key,
         )
     else:
         pairs = vector_store.similarity_search_with_score(
             question,
-            k=top_k or settings.retriever_top_k,
+            k=resolved_k,
             class_id=class_key,
         )
 
@@ -337,6 +368,7 @@ def retrieve_class_chunks(
             content=document.page_content,
             score=float(raw_score),
             metadata=dict(document.metadata or {}),
+            score_kind=score_kind,
         )
         if chunk.document_id and chunk.document_id in allowed:
             chunks.append(chunk)
@@ -364,6 +396,7 @@ def decide_source(
             store=store,
             top_k=top_k,
             query_vector=query_vector,
+            hybrid=False,
         )
     except Exception:  # retrieval outage must not refuse the request
         logger.warning(
