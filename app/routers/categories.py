@@ -1,5 +1,6 @@
 """Router for Class Categories management (AI-91, Epic E6)."""
 
+import logging
 import uuid
 
 from fastapi import APIRouter, Depends, HTTPException, status
@@ -18,6 +19,8 @@ from app.schemas.category import (
 from app.services import category_service
 
 router = APIRouter(prefix="/api/classes/{class_id}/categories", tags=["categories"])
+
+logger = logging.getLogger(__name__)
 
 
 @router.get("", response_model=CategoryTreeResponse)
@@ -95,7 +98,8 @@ def generate_categories(
             categories=[CategoryRead.model_validate(c) for c in cats],
         )
     except Exception as exc:
+        logger.exception("Category generation failed for class %s", class_id)
         raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"AI generation failed: {exc}",
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="Category generation failed. Please try again.",
         ) from exc

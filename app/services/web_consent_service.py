@@ -89,9 +89,9 @@ def create_offer_for_result(
     conflict_note: str | None = None,
     conflict_citations: list[dict] | None = None,
 ) -> ChatWebConsent | None:
-    """Create one pending offer for a partial/none course-evidence turn."""
+    """Create one pending offer only when no course evidence answered the turn."""
 
-    if result.status == "full":
+    if result.status != "none":
         return None
 
     scope_kind, segments = _query_scope_for_result(question, result)

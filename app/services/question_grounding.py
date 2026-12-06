@@ -76,6 +76,20 @@ def check_grounding(item: dict[str, Any], material: str) -> GroundingResult:
     if normalised_reference in normalised_material:
         return GroundingResult(True)
 
+    # Check if section in parentheses appears in material, e.g. "Unit 1 - Doc (Section 1.2)"
+    paren_match = re.search(r"\(([^)]+)\)", reference)
+    if paren_match:
+        sec_text = _normalise(paren_match.group(1))
+        if sec_text and sec_text in normalised_material:
+            return GroundingResult(True)
+
+    # Check if trailing section after hyphen appears in material
+    parts = reference.split(" - ")
+    for part in parts[1:]:
+        sub_text = _normalise(part)
+        if sub_text and len(sub_text) >= 5 and sub_text in normalised_material:
+            return GroundingResult(True)
+
     return GroundingResult(
         False,
         f"source_reference {reference!r} does not appear in the supplied material",
@@ -197,7 +211,9 @@ def _answer_cue_warnings(index: int, options: Any) -> list[str]:
     longest_wrong = max(wrong)
     if longest_correct > longest_wrong + ANSWER_CUE_TOLERANCE:
         return [
-            f"item {index}: correct option is {longest_correct} chars but the "
-            f"longest distractor is {longest_wrong} chars, which gives the answer away"
+            (
+                f"item {index}: correct option is {longest_correct} chars but the "
+                f"longest distractor is {longest_wrong} chars, which gives the answer away"
+            )
         ]
     return []

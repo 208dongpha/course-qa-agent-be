@@ -621,3 +621,74 @@ def test_non_admin_cannot_read_or_change_threshold(client, request, role_fixture
 
 def test_threshold_config_requires_authentication(client):
     assert client.get("/api/admin/retrieval-config").status_code == 401
+
+
+class _FakeHybridStore:
+    def __init__(self, pairs: list[tuple[Document, float]]):
+        self.pairs = pairs
+        self.hybrid_calls: list[dict] = []
+        self.dense_calls: list[dict] = []
+
+    def hybrid_search_by_vector_with_score(self, embedding, query, k=None, *, class_id=None):
+        self.hybrid_calls.append(
+            {"embedding": embedding, "query": query, "k": k, "class_id": class_id}
+        )
+        return self.pairs
+
+    def similarity_search_by_vector_with_score(self, embedding, k=None, *, class_id=None):
+        self.dense_calls.append({"embedding": embedding, "k": k, "class_id": class_id})
+        return self.pairs
+
+    def similarity_search_with_score(self, query, k=None, *, class_id=None):
+        self.dense_calls.append({"query": query, "k": k, "class_id": class_id})
+        return self.pairs
+
+
+def test_retrieve_class_chunks_uses_hybrid_search_by_default_when_supported(
+    db_session, monkeypatch
+):
+    clazz, doc = _seed_class_and_document(db_session)
+    store = _FakeHybridStore([_chunk("re.sub replaces text", score=0.8333, document_id=str(doc.id))])
+    monkeypatch.setattr(settings, "hybrid_search_enabled", True)
+    monkeypatch.setattr(settings, "reranker_enabled", True)
+
+    chunks = rag_service.retrieve_class_chunks(
+        db_session,
+        question="What does re.sub do?",
+        class_id=clazz.id,
+        store=store,
+        top_k=5,
+        query_vector=[0.1, 0.2],
+    )
+
+    assert len(store.hybrid_calls) == 1
+    assert store.hybrid_calls[0]["query"] == "What does re.sub do?"
+    assert store.hybrid_calls[0]["class_id"] == str(clazz.id)
+    assert len(store.dense_calls) == 0
+    assert chunks[0].score_kind == "rrf"
+
+
+@pytest.mark.parametrize(
+    ("hybrid_enabled", "reranker_enabled"),
+    [(False, True), (True, False)],
+)
+def test_retrieve_class_chunks_falls_back_to_dense_when_reranker_or_hybrid_disabled(
+    db_session, monkeypatch, hybrid_enabled, reranker_enabled
+):
+    clazz, doc = _seed_class_and_document(db_session)
+    store = _FakeHybridStore([_chunk("re.sub replaces text", score=0.77, document_id=str(doc.id))])
+    monkeypatch.setattr(settings, "hybrid_search_enabled", hybrid_enabled)
+    monkeypatch.setattr(settings, "reranker_enabled", reranker_enabled)
+
+    chunks = rag_service.retrieve_class_chunks(
+        db_session,
+        question="What does re.sub do?",
+        class_id=clazz.id,
+        store=store,
+        top_k=5,
+        query_vector=[0.1, 0.2],
+    )
+
+    assert len(store.hybrid_calls) == 0
+    assert len(store.dense_calls) == 1
+    assert chunks[0].score_kind == "cosine"

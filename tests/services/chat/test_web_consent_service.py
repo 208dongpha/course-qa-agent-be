@@ -24,6 +24,7 @@ from app.services import (
     rag_service,
     strict_chat_service,
     strict_web_service,
+    suggestion_service,
     web_consent_service,
 )
 from app.services.llm import gateway
@@ -154,7 +155,7 @@ async def _collect(stream) -> list[str]:
     return [item async for item in stream]
 
 
-def test_partial_offer_stores_only_missing_and_conflicting_segments(db: Session) -> None:
+def test_partial_result_creates_no_offer(db: Session) -> None:
     session = _session(db)
     offer = web_consent_service.create_offer_for_result(
         db,
@@ -166,14 +167,11 @@ def test_partial_offer_stores_only_missing_and_conflicting_segments(db: Session)
         result=_result("partial", unsupported=("x",), conflicting=("y",)),
     )
 
-    assert offer is not None
-    assert offer.scope_kind == "missing"
-    assert offer.scope_segments == ["missing part 1", "conflict part 1"]
-    assert offer.query_text == "missing part 1 conflict part 1"
-    assert offer.status == "pending"
+    assert offer is None
+    assert db.query(ChatWebConsent).count() == 0
 
 
-def test_offer_preserves_conflict_warning_and_citations(db: Session) -> None:
+def test_none_offer_keeps_conflict_warning_and_citations(db: Session) -> None:
     session = _session(db)
     offer = web_consent_service.create_offer_for_result(
         db,
@@ -182,7 +180,7 @@ def test_offer_preserves_conflict_warning_and_citations(db: Session) -> None:
         session_id=session.id,
         assistant_message_id=None,
         question="What is X and Y?",
-        result=_result("partial", conflicting=("y",)),
+        result=_result("none", conflicting=("y",)),
         conflict_note="Source 1 says early; source 2 says late.",
         conflict_citations=[
             {
@@ -200,6 +198,7 @@ def test_offer_preserves_conflict_warning_and_citations(db: Session) -> None:
         ],
     )
     assert offer is not None
+    assert offer.scope_kind == "full"
     assert offer.conflict_note == "Source 1 says early; source 2 says late."
     read = web_consent_service.offer_read(offer)
     assert read.conflict_note == offer.conflict_note
@@ -224,7 +223,8 @@ def test_none_offer_uses_the_full_question_scope(db: Session) -> None:
     assert offer.query_text == "Whole compound question?"
 
 
-def test_full_result_creates_no_offer(db: Session) -> None:
+@pytest.mark.parametrize("status", ["full", "partial"])
+def test_non_none_result_creates_no_offer(db: Session, status: str) -> None:
     session = _session(db)
     offer = web_consent_service.create_offer_for_result(
         db,
@@ -233,19 +233,10 @@ def test_full_result_creates_no_offer(db: Session) -> None:
         session_id=session.id,
         assistant_message_id=None,
         question="Full question",
-        result=_result("partial"),
+        result=_result(status),
     )
-    # A partial result with no missing segments still falls back to the whole question.
-    assert offer is not None
-    assert web_consent_service.create_offer_for_result(
-        db,
-        user_id=db.info["user_id"],
-        class_id=db.info["class_id"],
-        session_id=session.id,
-        assistant_message_id=None,
-        question="Full question",
-        result=StrictSourcesResult(question="Full question", status="full", answer="ok"),
-    ) is None
+    assert offer is None
+    assert db.query(ChatWebConsent).count() == 0
 
 
 def test_expire_pending_offers_invalidates_only_the_target_conversation(db: Session) -> None:
@@ -462,6 +453,16 @@ def test_accept_runs_isolated_web_step_and_persists_separate_answer(
     monkeypatch.setattr(rag_service, "decide_source", must_not_run)
     monkeypatch.setattr(chat_retrieval_service, "retrieve_for_chat", must_not_run)
 
+    suggestion_calls: dict = {}
+
+    async def fake_suggestions(**kwargs):
+        suggestion_calls.update(kwargs)
+        return ["What about queues?"]
+
+    monkeypatch.setattr(
+        suggestion_service, "generate_followup_questions", fake_suggestions
+    )
+
     stream = asyncio.run(
         strict_chat_service.decide_consent(
             db=db,
@@ -481,6 +482,7 @@ def test_accept_runs_isolated_web_step_and_persists_separate_answer(
         "token",
         "token",
         "citation",
+        "suggestions",
         "done",
     ]
     assert events[0][1]["message"] == "Searching the web"
@@ -488,9 +490,14 @@ def test_accept_runs_isolated_web_step_and_persists_separate_answer(
         "**Web answer [1]."
     )
     assert events[4][1]["url"] == "https://example.com/reference"
-    assert events[5][1]["source"] == rag_service.SOURCE_INTERNET
-    assert events[5][1]["used_web_search"] is True
-    assert events[5][1]["assistant_message_id"]
+    assert events[5][1] == {"questions": ["What about queues?"]}
+    assert events[6][1]["source"] == rag_service.SOURCE_INTERNET
+    assert events[6][1]["used_web_search"] is True
+    assert events[6][1]["assistant_message_id"]
+    assert events[6][1]["suggested_questions"] == ["What about queues?"]
+    assert suggestion_calls["history"] == ""
+    assert suggestion_calls["question"] == "Original question and missing part"
+    assert "queues" in suggestion_calls["chunks"][0].content.lower()
     assert queries == ["Original question and missing part"]
     assert forbidden_calls == []
     assert prompts
@@ -505,6 +512,7 @@ def test_accept_runs_isolated_web_step_and_persists_separate_answer(
     assert messages[0].used_web_search is True
     assert messages[0].content == "**Web answer [1]."
     assert messages[0].citations[0]["url"] == "https://example.com/reference"
+    assert messages[0].suggested_questions == ["What about queues?"]
     assert "Original question" not in " ".join(str(m.content) for m in messages)
 
     db.refresh(offer)
@@ -524,7 +532,9 @@ def test_accept_runs_isolated_web_step_and_persists_separate_answer(
     )
     assert duplicate.status == "already_consumed"
     assert duplicate.answer == "**Web answer [1]."
+    assert duplicate.suggested_questions == ["What about queues?"]
     assert len(queries) == 1
+    assert len(prompts) == 1
 
 
 @pytest.mark.parametrize(

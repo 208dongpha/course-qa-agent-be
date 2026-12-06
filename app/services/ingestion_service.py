@@ -7,11 +7,9 @@ from sqlalchemy.orm import Session
 
 from app.config import settings
 from app.core.database import get_session_local
-from app.models.course import Class
-from app.services import document_service, document_validation_service
-from app.services.document_validation_service import DocumentRelevanceError
+from app.services import document_service, gemini_key_service
 from app.services.embedding.gemini_embedding import GeminiEmbedding
-from app.services.ingestion.chunker import build_chunk_context, markdown_chunker, recursive_chunker
+from app.services.ingestion.chunker import build_chunk_context, chunk_document
 from app.services.ingestion.cleaner import clean_marker_markdown
 from app.services.ingestion.syllabus_parser import (
     SyllabusFormatError,
@@ -27,14 +25,12 @@ def _failure_reason(error: Exception) -> str:
     """Return a short message suitable for the trainer-facing UI."""
     message = str(error)
     upper_message = message.upper()
+    if gemini_key_service.is_daily_quota_error(error):
+        return "Gemini embedding quota is exhausted for today. Retry tomorrow."
     if "RESOURCE_EXHAUSTED" in upper_message or "QUOTA" in upper_message:
-        if "PER DAY" in upper_message or "PERDAY" in upper_message:
-            return "Gemini embedding quota is exhausted for today. Retry tomorrow."
         return "Gemini embedding rate limit was hit repeatedly. Wait a minute, then retry the document."
     if isinstance(error, FileNotFoundError):
         return "The stored source file could not be found. Upload the document again."
-    if isinstance(error, DocumentRelevanceError):
-        return f"Course relevance: {error}"
     if isinstance(error, SyllabusFormatError):
         return "Syllabus format is not recognized or contains no course units."
     if isinstance(error, ValueError):
@@ -76,25 +72,6 @@ def process_document(db: Session, document_id: uuid.UUID | str, force: bool = Fa
 
         file_name = getattr(record, "file_name", "") or path.name
 
-        # Validate course relevance before vector indexing
-        clazz = db.get(Class, record.class_id)
-        if (
-            clazz
-            and isinstance(getattr(clazz, "name", None), str)
-            and not force
-        ):
-            class_desc = clazz.info.description if getattr(clazz, "info", None) else None
-            is_relevant, rejection_reason = document_validation_service.validate_document_relevance(
-                db,
-                class_name=clazz.name,
-                class_code=clazz.code,
-                class_description=class_desc,
-                file_name=file_name,
-                document_text=markdown,
-            )
-            if not is_relevant:
-                raise DocumentRelevanceError(rejection_reason or "Document does not match course subject.")
-
         roadmap = (
             parse_syllabus_markdown(markdown)
             if is_syllabus_document(file_name, markdown)
@@ -102,8 +79,13 @@ def process_document(db: Session, document_id: uuid.UUID | str, force: bool = Fa
         )
 
         metadata = document_service.build_qdrant_payload(record)
-        chunks = markdown_chunker(markdown, metadata=metadata)
-        chunks = recursive_chunker(chunks)
+        chunks, plan = chunk_document(
+            markdown,
+            metadata=metadata,
+            outline=parsed.get("metadata", {}).get("outline"),
+            strategy="legacy" if roadmap is not None else settings.chunking_strategy,
+        )
+        logger.info("Chunked document %s into %d chunks (%s)", record.id, len(chunks), plan.reason)
         if not chunks:
             raise ValueError("Document did not produce any searchable chunks.")
 

@@ -24,7 +24,7 @@ import threading
 import uuid
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
-from typing import Any, Protocol
+from typing import Any, Literal, Protocol
 
 import httpx
 from langchain_core.documents import Document
@@ -94,6 +94,7 @@ class ScoredChunk:
     content: str
     score: float
     metadata: dict[str, Any] = field(default_factory=dict)
+    score_kind: Literal["cosine", "rrf", "rerank"] = "cosine"
 
     @property
     def document_id(self) -> str:
@@ -306,6 +307,7 @@ def retrieve_class_chunks(
     store: VectorStore | None = None,
     top_k: int | None = None,
     query_vector: list[float] | None = None,
+    hybrid: bool | None = None,
 ) -> list[ScoredChunk]:
     """Retrieve the top-k chunks of one class (AC-01) and drop dead documents.
 
@@ -313,20 +315,49 @@ def retrieve_class_chunks(
     ``document_service.build_qdrant_payload``, so another class can never leak
     into an answer. AI-39's guard then removes chunks whose document was
     deleted or replaced before answer generation (AC-02 defense in depth).
+    When ``HYBRID_SEARCH_ENABLED`` and ``RERANKER_ENABLED`` are both active,
+    Qdrant runs native Dense + BM25 RRF fusion and tags chunks with
+    ``score_kind="rrf"``; otherwise dense cosine search is used.
     """
 
     class_key = str(class_id)
     vector_store = store or default_vector_store(db)
-    if query_vector is not None and hasattr(vector_store, 'similarity_search_by_vector_with_score'):
+    resolved_k = top_k or settings.retriever_top_k
+    use_hybrid = (
+        settings.hybrid_search_enabled and settings.reranker_enabled
+        if hybrid is None
+        else hybrid
+    )
+    score_kind: Literal["cosine", "rrf"] = "cosine"
+    if (
+        use_hybrid
+        and query_vector is not None
+        and hasattr(vector_store, "hybrid_search_by_vector_with_score")
+    ):
+        pairs = vector_store.hybrid_search_by_vector_with_score(
+            query_vector,
+            question,
+            k=resolved_k,
+            class_id=class_key,
+        )
+        score_kind = "rrf"
+    elif use_hybrid and hasattr(vector_store, "hybrid_search_with_score"):
+        pairs = vector_store.hybrid_search_with_score(
+            question,
+            k=resolved_k,
+            class_id=class_key,
+        )
+        score_kind = "rrf"
+    elif query_vector is not None and hasattr(vector_store, "similarity_search_by_vector_with_score"):
         pairs = vector_store.similarity_search_by_vector_with_score(
             query_vector,
-            k=top_k or settings.retriever_top_k,
+            k=resolved_k,
             class_id=class_key,
         )
     else:
         pairs = vector_store.similarity_search_with_score(
             question,
-            k=top_k or settings.retriever_top_k,
+            k=resolved_k,
             class_id=class_key,
         )
 
@@ -337,6 +368,7 @@ def retrieve_class_chunks(
             content=document.page_content,
             score=float(raw_score),
             metadata=dict(document.metadata or {}),
+            score_kind=score_kind,
         )
         if chunk.document_id and chunk.document_id in allowed:
             chunks.append(chunk)
@@ -364,6 +396,7 @@ def decide_source(
             store=store,
             top_k=top_k,
             query_vector=query_vector,
+            hybrid=False,
         )
     except Exception:  # retrieval outage must not refuse the request
         logger.warning(
@@ -744,6 +777,70 @@ def search_internet(
 
 GenerateAnswer = Callable[[str, str], str]
 InternetSearch = Callable[[str], Sequence[WebResult]]
+
+
+def filter_relevant_web_results(
+    question: str,
+    results: Sequence[WebResult],
+    *,
+    threshold: float | None = None,
+    score_fn: Callable[[str, str], float] | None = None,
+) -> list[WebResult]:
+    """Drop web results that do not answer the question (AI-168).
+
+    A search engine returns pages that match the *words* of a query, not pages
+    that answer it. Scoring each result against the question before it reaches
+    the prompt keeps an off-topic page from becoming a citation.
+
+    The score is the Cross Encoder relevance in ``[0, 1]``. The threshold comes
+    from ``WEB_RELEVANCE_THRESHOLD``; ``0`` disables the filter. Only the drop
+    count and the scores are logged — never the question, the page text or the
+    URL.
+    """
+
+    if not results:
+        return []
+
+    cutoff = settings.web_relevance_threshold if threshold is None else threshold
+    if cutoff <= 0:
+        return list(results)
+
+    if score_fn is None:
+        from app.services import reranker_service
+
+        if not reranker_service.is_ready():
+            # Loading the Cross Encoder takes seconds and can fail outright; a
+            # cold model must not consume the answer budget. The app warms it
+            # up at startup, so this only degrades when warm-up did not run.
+            logger.info(
+                "Web relevance filter skipped: Cross Encoder is not loaded; keeping %d results.",
+                len(results),
+            )
+            return list(results)
+        score_fn = reranker_service.score_text_pair
+
+    kept: list[WebResult] = []
+    dropped = 0
+    for result in results:
+        try:
+            score = float(score_fn(question, f"{result.title} {result.content}"))
+        except Exception:  # noqa: BLE001 - a scorer failure must not lose the result
+            logger.warning("Web relevance scoring failed; keeping the result.")
+            kept.append(result)
+            continue
+        if score >= cutoff:
+            kept.append(result)
+        else:
+            dropped += 1
+
+    if dropped:
+        logger.info(
+            "Dropped %d of %d web results below the relevance threshold %.2f.",
+            dropped,
+            len(results),
+            cutoff,
+        )
+    return kept
 
 
 def prepare_web_answer(

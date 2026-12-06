@@ -6,12 +6,42 @@ import uuid
 from datetime import datetime
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 QuestionTypeLiteral = Literal["SINGLE_CHOICE", "MULTIPLE_CHOICE", "FILL_IN_BLANK"]
 DifficultyLiteral = Literal[
-    "NOVICE", "BEGINNER", "COMPETENT", "PROFICIENT", "MASTER", "REMEMBER", "UNDERSTAND", "APPLY"
+    "REMEMBER",
+    "UNDERSTAND",
+    "APPLY",
+    "ANALYZE",
+    "NO_EXPERIENCE",
+    "BASIC",
+    "INTERMEDIATE",
+    "ADVANCED",
+    "EXPERT",
+    "NOVICE",
+    "BEGINNER",
+    "COMPETENT",
+    "PROFICIENT",
+    "MASTER",
 ]
+
+LEVEL_NORMALIZATION = {
+    "REMEMBER": "REMEMBER",
+    "UNDERSTAND": "UNDERSTAND",
+    "APPLY": "APPLY",
+    "ANALYZE": "ANALYZE",
+    "NOVICE": "REMEMBER",
+    "NO_EXPERIENCE": "REMEMBER",
+    "BEGINNER": "UNDERSTAND",
+    "BASIC": "UNDERSTAND",
+    "COMPETENT": "APPLY",
+    "INTERMEDIATE": "APPLY",
+    "PROFICIENT": "ANALYZE",
+    "ADVANCED": "ANALYZE",
+    "MASTER": "ANALYZE",
+    "EXPERT": "ANALYZE",
+}
 SourceTypeLiteral = Literal["DOCUMENT", "CHAT_MISCONCEPTION", "MANUAL", "EXCEL_IMPORT"]
 StatusLiteral = Literal["DRAFT", "APPROVED", "ARCHIVED"]
 OptionLabelLiteral = Literal["A", "B", "C", "D", "E", "F"]
@@ -43,7 +73,7 @@ class BankQuestionCreate(BaseModel):
     question_type: QuestionTypeLiteral
     question: str = Field(..., min_length=1)
     points: float = Field(default=1.0, gt=0)
-    difficulty: DifficultyLiteral = "NOVICE"
+    difficulty: DifficultyLiteral = "REMEMBER"
     skill_id: uuid.UUID | None = None
     explanation: str | None = None
     rubric: str | None = None
@@ -54,6 +84,13 @@ class BankQuestionCreate(BaseModel):
     options: list[BankQuestionOptionCreate] = []
     correct_answers: list[str] | None = None
     grading_config: dict[str, Any] | None = None
+
+    @field_validator("difficulty", mode="before")
+    @classmethod
+    def normalize_difficulty(cls, v: Any) -> str:
+        if isinstance(v, str):
+            return LEVEL_NORMALIZATION.get(v.upper(), v.upper())
+        return v
 
 
 class BankQuestionUpdate(BaseModel):
@@ -73,6 +110,13 @@ class BankQuestionUpdate(BaseModel):
     options: list[BankQuestionOptionCreate] | None = None
     correct_answers: list[str] | None = None
     grading_config: dict[str, Any] | None = None
+
+    @field_validator("difficulty", mode="before")
+    @classmethod
+    def normalize_difficulty(cls, v: Any) -> str | None:
+        if isinstance(v, str):
+            return LEVEL_NORMALIZATION.get(v.upper(), v.upper())
+        return v
 
 
 class BankQuestionRead(BaseModel):
@@ -105,9 +149,6 @@ class BankQuestionRead(BaseModel):
 class BankQuestionListResponse(BaseModel):
     total: int
     items: list[BankQuestionRead]
-    counts_by_difficulty: dict[str, int] = {}
-    counts_by_type: dict[str, int] = {}
-    counts_by_status: dict[str, int] = {}
 
 
 class DocumentQuestionGenRequest(BaseModel):
@@ -122,16 +163,24 @@ class DocumentQuestionGenRequest(BaseModel):
         default_factory=lambda: ["NOVICE", "BEGINNER", "COMPETENT", "PROFICIENT", "MASTER"]
     )
     questions_per_level: dict[str, int] | None = None
-    num_questions: int = Field(default=5, ge=1, le=50)
+    num_questions: int = Field(default=5, ge=1, le=200)
+    questions_per_skill: int | None = Field(default=None, ge=1, le=50)
 
 
 class MisconceptionGenRequest(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
     timeframe_days: int = Field(default=14, ge=1, le=90)
+    uncovered_only: bool = Field(default=True)
+    excluded_patterns: list[str] = Field(default_factory=list)
+    topic_patterns: list[str] = Field(default_factory=list)
     skill_ids: list[uuid.UUID] = Field(default_factory=list)
+    difficulty_levels: list[DifficultyLiteral] = Field(
+        default_factory=lambda: ["REMEMBER", "UNDERSTAND", "APPLY", "ANALYZE"]
+    )
     questions_per_level: dict[str, int] | None = None
     num_questions: int = Field(default=5, ge=1, le=30)
+    questions_per_theme: int | None = Field(default=None, ge=1, le=10)
 
 
 class BulkStatusUpdateRequest(BaseModel):

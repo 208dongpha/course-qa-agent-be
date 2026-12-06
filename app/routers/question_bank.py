@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import uuid
 from typing import Annotated
 
@@ -25,6 +26,8 @@ from app.services import course_service, question_bank_service, user_service
 
 router = APIRouter(prefix="/api/classes/{class_id}/question-bank", tags=["question-bank"])
 
+logger = logging.getLogger(__name__)
+
 
 def _require_class_teacher(db: Session, user: User, class_id: uuid.UUID) -> Class:
     """Allow admins, the primary trainer, or co-trainers of this class."""
@@ -45,28 +48,16 @@ def _require_class_teacher(db: Session, user: User, class_id: uuid.UUID) -> Clas
 @router.get("", response_model=BankQuestionListResponse)
 def list_questions(
     class_id: uuid.UUID,
-    skill_id: Annotated[uuid.UUID | None, Query(description="Filter by linked skill ID")] = None,
-    question_type: Annotated[str | None, Query(description="Filter by type (SINGLE_CHOICE, MULTIPLE_CHOICE, FILL_IN_BLANK)")] = None,
-    difficulty: Annotated[str | None, Query(description="Filter by difficulty")] = None,
-    status_filter: Annotated[str | None, Query(alias="status", description="Filter by status (DRAFT, APPROVED, ARCHIVED, ALL)")] = None,
-    source_type: Annotated[str | None, Query(description="Filter by source type")] = None,
-    search: Annotated[str | None, Query(description="Text search query")] = None,
     skip: Annotated[int, Query(ge=0)] = 0,
     limit: Annotated[int, Query(ge=1, le=200)] = 100,
     db: Session = Depends(get_db),
     user: User = Depends(get_current_user),
 ) -> BankQuestionListResponse:
-    """List and search questions in the class repository with aggregated metrics."""
+    """List questions in the class repository (client groups by skill folder and filters locally)."""
     _require_class_teacher(db, user, class_id)
     return question_bank_service.list_bank_questions(
         db=db,
         class_id=class_id,
-        skill_id=skill_id,
-        question_type=question_type,
-        difficulty=difficulty,
-        status=status_filter,
-        source_type=source_type,
-        search=search,
         skip=skip,
         limit=limit,
     )
@@ -158,7 +149,11 @@ def generate_from_documents(
         )
         return [question_bank_service._to_read_dto(q) for q in created]
     except Exception as exc:
-        raise HTTPException(status_code=500, detail=f"Failed to generate questions: {exc}") from exc
+        logger.exception("Question generation failed for class %s", class_id)
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="Question generation failed. Please try again.",
+        ) from exc
 
 
 @router.post("/mine-misconceptions", response_model=list[BankQuestionRead])
@@ -179,7 +174,11 @@ def mine_misconceptions(
         )
         return [question_bank_service._to_read_dto(q) for q in created]
     except Exception as exc:
-        raise HTTPException(status_code=500, detail=f"Failed to mine misconceptions: {exc}") from exc
+        logger.exception("Misconception mining failed for class %s", class_id)
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="Misconception mining failed. Please try again.",
+        ) from exc
 
 
 @router.post("/bulk-status")

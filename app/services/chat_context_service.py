@@ -25,17 +25,30 @@ from typing import Any
 
 from fastapi import HTTPException, status
 from langchain_core.messages import HumanMessage, SystemMessage
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
 
 from app.config.config import settings
 from app.core.prompt_manager import get_prompt_manager
-from app.models.chat import ChatMessage, ChatSession
+from app.models.chat import ChatMessage, ChatSession, ChatWebConsent
+from app.services.chat_consent_index import (
+    EMPTY_CONSENT_INDEX,
+    ConsentIndex,
+    build_consent_index,
+)
 from app.services.llm import gateway
 
 logger = logging.getLogger(__name__)
 
 _CITATION_MARKER = re.compile(r"\[\d+\]")
+
+# AI-186 AC-04: the follow-up rewrite shares one wall-clock deadline between the
+# primary and fallback model. The primary gets this share of the remaining
+# budget; the fallback gets everything left after it. A 60/40 split leaves the
+# fallback enough time to answer while still giving the primary (the model the
+# admin configured) the larger slice. Both are also capped by
+# CHAT_CONDENSE_TIMEOUT_SECONDS, so the split never exceeds the per-call cap.
+PRIMARY_BUDGET_SHARE = 0.6
 
 
 @dataclass(frozen=True)
@@ -93,9 +106,13 @@ async def _ainvoke_short(
         return await model.ainvoke(messages)
 
     cap = settings.chat_condense_timeout_seconds
-    timeout = _remaining_timeout(deadline, cap)
-    if timeout <= 0:
+    remaining = _remaining_timeout(deadline, cap)
+    if remaining <= 0:
         raise TimeoutError("No time left for the follow-up rewrite.")
+    # AI-186 AC-04: the primary gets PRIMARY_BUDGET_SHARE of what is left, the
+    # fallback gets the remainder. The split is computed once so a slow primary
+    # cannot eat the fallback's slice.
+    primary_timeout = remaining * PRIMARY_BUDGET_SHARE
 
     started = time.monotonic()
     try:
@@ -103,11 +120,11 @@ async def _ainvoke_short(
             gateway.ainvoke_chat(
                 db,
                 messages,
-                timeout=timeout,
+                timeout=primary_timeout,
                 allow_fallback=False,
                 avoid_sticky_key=True,
             ),
-            timeout=timeout,
+            timeout=primary_timeout,
         )
     except Exception as exc:  # any provider failure may need the fallback
         logger.warning(
@@ -116,19 +133,19 @@ async def _ainvoke_short(
             type(exc).__name__,
             settings.chat_fallback_model,
         )
-        timeout = _remaining_timeout(deadline, cap)
-        if timeout <= 0:
+        fallback_timeout = _remaining_timeout(deadline, cap)
+        if fallback_timeout <= 0:
             raise TimeoutError("No time left for the fallback rewrite.") from exc
         return await asyncio.wait_for(
             gateway.ainvoke_chat(
                 db,
                 messages,
                 model=settings.chat_fallback_model,
-                timeout=timeout,
+                timeout=fallback_timeout,
                 allow_fallback=False,
                 avoid_sticky_key=True,
             ),
-            timeout=timeout,
+            timeout=fallback_timeout,
         )
 
 
@@ -158,23 +175,84 @@ def _validate_session(
     return session
 
 
-def _as_exchanges(messages: Sequence[ChatMessage]) -> list[ConversationExchange]:
-    """Pair USER and ASSISTANT rows in chronological order.
+def _as_exchanges(
+    messages: Sequence[ChatMessage],
+    consents: ConsentIndex = EMPTY_CONSENT_INDEX,
+) -> list[ConversationExchange]:
+    """Resolve one answer per USER row using parent links and consent proof.
 
-    Orphaned messages (for example a failed generation) are ignored so the
-    model never sees half a turn as conversational context.
+    A web answer is used only when a consumed consent row binds it to the course
+    answer that belongs to the same USER turn. Legacy adjacent answers are kept
+    only when they have no parent; orphan answers and unconsumed web answers are
+    ignored so the model never sees half a turn as conversational context.
     """
 
+    ordered = list(messages)
+    children: dict[uuid.UUID, list[ChatMessage]] = {}
+    for message in ordered:
+        if message.parent_message_id:
+            children.setdefault(message.parent_message_id, []).append(message)
+
+    used: set[uuid.UUID] = set()
     exchanges: list[ConversationExchange] = []
-    pending_user: str | None = None
+    for index, user in enumerate(ordered):
+        if user.role != "USER" or user.id in used:
+            continue
 
-    for message in messages:
-        if message.role == "USER":
-            pending_user = message.content
-        elif message.role == "ASSISTANT" and pending_user is not None:
-            exchanges.append(ConversationExchange(user=pending_user, assistant=message.content))
-            pending_user = None
+        course_candidates = [
+            child
+            for child in children.get(user.id, [])
+            if child.role == "ASSISTANT" and not child.used_web_search
+        ]
+        course = course_candidates[0] if course_candidates else None
+        web: ChatMessage | None = None
 
+        if course is not None:
+            for child in children.get(course.id, []):
+                if (
+                    child.role == "ASSISTANT"
+                    and child.used_web_search
+                    and consents.is_consumed(course.id, child.id)
+                ):
+                    web = child
+                    break
+        else:
+            # A direct USER-parent legacy web answer is still valid even when
+            # another USER message was interleaved before it. Adjacency is only
+            # for old rows that carry no parent link at all.
+            direct_legacy_web = next(
+                (
+                    child
+                    for child in children.get(user.id, [])
+                    if child.role == "ASSISTANT"
+                    and child.used_web_search
+                    and not consents.web_has_consent(child.id)
+                ),
+                None,
+            )
+            if direct_legacy_web is not None:
+                web = direct_legacy_web
+            else:
+                following = ordered[index + 1] if index + 1 < len(ordered) else None
+                if (
+                    following is not None
+                    and following.role == "ASSISTANT"
+                    and following.parent_message_id is None
+                ):
+                    if following.used_web_search:
+                        if not consents.web_has_consent(following.id):
+                            web = following
+                    else:
+                        course = following
+
+        chosen = web or course
+        if chosen is None or chosen.id in used:
+            continue
+        used.add(user.id)
+        used.add(chosen.id)
+        if course is not None:
+            used.add(course.id)
+        exchanges.append(ConversationExchange(user=user.content, assistant=chosen.content))
     return exchanges
 
 
@@ -222,7 +300,7 @@ def load_recent_exchanges(
             ChatMessage.excluded_from_context.is_(False),
         )
         .order_by(ChatMessage.created_at.desc(), ChatMessage.id.desc())
-        .limit(limit * 2 + 2)
+        .limit(limit * 3 + 2)
     ).all()
 
     # Legacy rows may share a timestamp because the pair was inserted in one
@@ -234,7 +312,25 @@ def load_recent_exchanges(
             0 if message.role == "USER" else 1,
         ),
     )
-    exchanges = _as_exchanges(ordered)[-limit:]
+    assistant_ids = [message.id for message in ordered if message.role == "ASSISTANT"]
+    consents = EMPTY_CONSENT_INDEX
+    if assistant_ids:
+        consent_rows = db.execute(
+            select(
+                ChatWebConsent.assistant_message_id,
+                ChatWebConsent.web_message_id,
+                ChatWebConsent.status,
+            ).where(
+                ChatWebConsent.session_id == session_id,
+                ChatWebConsent.user_id == user_id,
+                or_(
+                    ChatWebConsent.assistant_message_id.in_(assistant_ids),
+                    ChatWebConsent.web_message_id.in_(assistant_ids),
+                ),
+            )
+        ).all()
+        consents = build_consent_index(consent_rows)
+    exchanges = _as_exchanges(ordered, consents)[-limit:]
     return _trim_to_budget(exchanges, max_chars=budget)
 
 

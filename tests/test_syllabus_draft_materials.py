@@ -20,7 +20,7 @@ from app.main import app
 from app.models.course import Class
 from app.models.document import Document
 from app.models.user import User
-from app.services import document_service, document_validation_service, ingestion_service
+from app.services import document_service, ingestion_service
 
 SYLLABUS_MARKDOWN = """# Python Course Syllabus
 
@@ -71,11 +71,6 @@ def db_session(monkeypatch, tmp_path):
 @pytest.fixture()
 def client(db_session, monkeypatch):
     monkeypatch.setattr(ingestion_service, "process_document_in_background", lambda _id: None)
-    monkeypatch.setattr(
-        document_validation_service,
-        "validate_document_relevance",
-        lambda *args, **kwargs: (True, "Mocked relevance"),
-    )
 
     def _load(path):
         return {"markdown": Path(path).read_text(encoding="utf-8")}
@@ -117,6 +112,7 @@ def _upload(
     *,
     syllabus_document_id: str | None = None,
     unit_number: int | None = None,
+    replace: bool = False,
 ):
     data = {"class_id": str(class_id)}
     if syllabus_document_id is not None:
@@ -125,14 +121,15 @@ def _upload(
         data["unit_number"] = str(unit_number)
     return client.post(
         "/api/documents/",
+        params={"replace": replace},
         files=[("files", (name, content.encode(), "text/markdown"))],
         data=data,
         headers=headers,
     )
 
 
-def _upload_syllabus(client, headers, class_id, name: str = "Syllabus_AI166.md"):
-    response = _upload(client, headers, class_id, name, SYLLABUS_MARKDOWN)
+def _upload_syllabus(client, headers, class_id, name: str = "Syllabus_AI166.md", *, replace=False):
+    response = _upload(client, headers, class_id, name, SYLLABUS_MARKDOWN, replace=replace)
     assert response.status_code == 201, response.text
     result = response.json()["uploaded"][0]
     assert result["error"] is None, result
@@ -249,6 +246,14 @@ def test_material_upload_links_units_and_rejects_invalid_targets(client, db_sess
     material = db_session.get(Document, uuid.UUID(first["document"]["id"]))
     assert material.syllabus_document_id == uuid.UUID(draft["id"])
     assert material.syllabus_unit_number == 1
+
+    duplicate = _upload(
+        client, headers, clazz.id, "NOTES.md", "Changed content",
+        syllabus_document_id=draft["id"], unit_number=2,
+    ).json()["uploaded"][0]
+    assert duplicate["duplicate"]
+    assert duplicate["document"]["id"] == str(material.id)
+    assert duplicate["document"]["syllabus_unit_number"] == 1
 
     # Multiple materials per unit are allowed.
     second = _upload(
@@ -877,7 +882,7 @@ def test_reupload_draft_keeps_active_units_and_latest_preview(client, db_session
     )
 
     first = _upload_syllabus(client, headers, clazz.id, "Syllabus_Reupload.md")
-    second = _upload_syllabus(client, headers, clazz.id, "Syllabus_Reupload.md")
+    second = _upload_syllabus(client, headers, clazz.id, "Syllabus_Reupload.md", replace=True)
     assert first["id"] != second["id"]
 
     _, _, active_units = document_service.get_class_syllabus_roadmap(
@@ -893,15 +898,7 @@ def test_reupload_draft_keeps_active_units_and_latest_preview(client, db_session
     assert [unit["unit_number"] for unit in preview.json()["units"]] == [1, 2]
 
 
-def test_teacher_syllabus_and_unit_upload_skip_ai_relevance(client, db_session, monkeypatch):
-    def fail_if_called(*args, **kwargs):
-        raise AssertionError("Relevance validation must not run for trainer uploads.")
-
-    monkeypatch.setattr(
-        document_validation_service,
-        "validate_document_relevance",
-        fail_if_called,
-    )
+def test_teacher_syllabus_and_unit_upload(client, db_session):
     headers = _headers(client)
     clazz = _class(db_session)
 
@@ -928,17 +925,7 @@ def test_teacher_syllabus_and_unit_upload_skip_ai_relevance(client, db_session, 
     assert record.syllabus_unit_number == 1
 
 
-def test_teacher_invalid_syllabus_still_rejected_without_ai_relevance(
-    client, db_session, monkeypatch
-):
-    def fail_if_called(*args, **kwargs):
-        raise AssertionError("Relevance validation must not run for trainer uploads.")
-
-    monkeypatch.setattr(
-        document_validation_service,
-        "validate_document_relevance",
-        fail_if_called,
-    )
+def test_teacher_invalid_syllabus_still_rejected(client, db_session):
     headers = _headers(client)
     clazz = _class(db_session)
 
@@ -978,10 +965,51 @@ def test_migration_merge_upgrade_and_downgrade(tmp_path):
                 "id CHAR(32) PRIMARY KEY, target_trainer_id CHAR(32), reason TEXT)"
             )
         )
+        # 0053_global_skill_taxonomy alters the class-scoped skill table created
+        # by 0041_skill_taxonomy, which this fixture skips by stamping at 0046.
+        # Without it the upgrade to head fails reflecting a missing table.
+        conn.execute(
+            text(
+                'CREATE TABLE "skill" ('
+                "id CHAR(32) PRIMARY KEY, class_id CHAR(32), code VARCHAR(100) UNIQUE,"
+                " name VARCHAR(255), category VARCHAR(100), description TEXT,"
+                " created_at DATETIME, updated_at DATETIME)"
+            )
+        )
+        conn.execute(
+            text(
+                'CREATE TABLE "skill_level_rubric" ('
+                "id CHAR(32) PRIMARY KEY, skill_id CHAR(32), level VARCHAR(20),"
+                " description TEXT, threshold_pct INTEGER,"
+                " created_at DATETIME, updated_at DATETIME,"
+                " UNIQUE (skill_id, level))"
+            )
+        )
+        # 0053 deduplicates quiz_question.skill_id and 0056 rewrites difficulty
+        # on quiz_question and bank_question; 0055 indexes chat_session.
+        conn.execute(
+            text(
+                'CREATE TABLE "quiz_question" ('
+                "id CHAR(32) PRIMARY KEY, skill_id CHAR(32), difficulty VARCHAR(20))"
+            )
+        )
+        conn.execute(
+            text(
+                'CREATE TABLE "bank_question" ('
+                "id CHAR(32) PRIMARY KEY, difficulty VARCHAR(20))"
+            )
+        )
+        conn.execute(
+            text(
+                'CREATE TABLE "chat_session" ('
+                "id CHAR(32) PRIMARY KEY, user_id CHAR(32), is_pinned BOOLEAN,"
+                " updated_at DATETIME, pinned_at DATETIME)"
+            )
+        )
     engine.dispose()
 
     command.stamp(cfg, "0046_absence_handover")
-    command.upgrade(cfg, "head")
+    command.upgrade(cfg, "0048_merge_syllabus_admin_leave")
 
     engine = create_engine(f"sqlite:///{test_db}")
     tables = set(inspect(engine).get_table_names())

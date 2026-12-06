@@ -12,6 +12,25 @@ def test_chat_context_defaults_to_twenty_exchanges():
     assert settings.chat_context_exchanges == 20
 
 
+def test_question_word_limits_default_to_three_and_two_hundred():
+    """AC-04: the documented defaults are the ones that ship."""
+    settings = Settings(_env_file=None)
+
+    assert settings.question_min_words == 3
+    assert settings.question_max_words == 200
+
+
+def test_question_word_limits_are_configurable_from_the_environment(monkeypatch):
+    """AC-04: both bounds change without a rebuild."""
+    monkeypatch.setenv("QUESTION_MIN_WORDS", "5")
+    monkeypatch.setenv("QUESTION_MAX_WORDS", "50")
+
+    settings = Settings(_env_file=None)
+
+    assert settings.question_min_words == 5
+    assert settings.question_max_words == 50
+
+
 def test_settings_loads_gemini_api_key_as_a_secret(monkeypatch):
     """Load a member's Gemini key as a masked secret value."""
     monkeypatch.setenv("GEMINI_API_KEY", "test-secret-key")
@@ -85,6 +104,16 @@ def test_settings_uses_confirmed_ai105_defaults():
     assert settings.smtp_port == 587
     assert settings.smtp_security == "STARTTLS"
     assert settings.email_rate_limit_per_minute == 20
+
+
+def test_scope_models_are_separate_and_configurable(monkeypatch):
+    monkeypatch.setenv("DECISION_MODEL", "gemini-decision-1")
+    monkeypatch.setenv("SCOPE_QUERY_MODEL", "models/gemini-3.5-flash-lite")
+
+    settings = Settings(_env_file=None)
+
+    assert settings.decision_model == "gemini-decision-1"
+    assert settings.scope_query_model == "models/gemini-3.5-flash-lite"
 
 
 def test_environment_cannot_override_fixed_ai105_configuration(monkeypatch):

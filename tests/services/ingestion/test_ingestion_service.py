@@ -19,13 +19,12 @@ def _record(path, status="processing"):
     )
 
 
-def test_process_document_indexes_chunks_and_marks_document_indexed(monkeypatch, tmp_path):
+def test_process_document_indexes_unrelated_material_and_marks_document_indexed(monkeypatch, tmp_path):
     monkeypatch.setattr(settings, "document_storage_dir", tmp_path)
     path = tmp_path / "lesson.txt"
-    path.write_text("lesson", encoding="utf-8")
+    path.write_text("Kitchen recipes", encoding="utf-8")
     record = _record(path)
     db = MagicMock()
-    chunks = [SimpleNamespace(page_content="lesson text", metadata={})]
     qdrant = MagicMock()
 
     monkeypatch.setattr(document_service, "get_document", lambda _db, _id: record)
@@ -36,18 +35,18 @@ def test_process_document_indexes_chunks_and_marks_document_indexed(monkeypatch,
         db.commit()
 
     monkeypatch.setattr(document_service, "supersede_older_versions", activate)
-    monkeypatch.setattr(ingestion_service, "_load_document", lambda _path: {"markdown": "# Lesson\nText", "images": {}})
+    monkeypatch.setattr(ingestion_service, "_load_document", lambda _path: {"markdown": "# Kitchen recipes\nBread dough", "images": {}})
     monkeypatch.setattr(ingestion_service, "QdrantStore", lambda embeddings: qdrant)
     monkeypatch.setattr(ingestion_service, "GeminiEmbedding", lambda **_: object())
-    monkeypatch.setattr(ingestion_service, "markdown_chunker", lambda _text, metadata: chunks)
-    monkeypatch.setattr(ingestion_service, "recursive_chunker", lambda docs, *args, **kwargs: docs)
 
     ingestion_service.process_document(db, record.id)
 
     assert record.status == "indexed"
+    chunks = qdrant.add_documents.call_args.args[0]
     assert chunks[0].metadata["chunk_index"] == 0
-    assert qdrant.add_documents.call_args.args[0] == chunks
+    assert "Bread dough" in chunks[0].page_content
     db.commit.assert_called_once()
+    db.get.assert_not_called()
 
 
 def test_process_document_indexes_generic_xlsx_with_sheet_row_locator(monkeypatch, tmp_path):
@@ -107,12 +106,6 @@ def test_process_document_marks_failed_and_removes_partial_vectors(monkeypatch, 
     monkeypatch.setattr(ingestion_service, "_load_document", lambda _path: {"markdown": "lesson", "images": {}})
     monkeypatch.setattr(ingestion_service, "QdrantStore", lambda embeddings: qdrant)
     monkeypatch.setattr(ingestion_service, "GeminiEmbedding", lambda **_: object())
-    monkeypatch.setattr(
-        ingestion_service,
-        "markdown_chunker",
-        lambda _text, metadata: [SimpleNamespace(page_content="lesson", metadata={})],
-    )
-    monkeypatch.setattr(ingestion_service, "recursive_chunker", lambda docs, *args, **kwargs: docs)
 
     ingestion_service.process_document(db, record.id)
 
@@ -134,7 +127,9 @@ def test_failure_reason_explains_embedding_rate_limit():
 
 
 def test_failure_reason_explains_daily_embedding_quota():
-    error = RuntimeError("429 RESOURCE_EXHAUSTED: quota limit exceeded per day for model")
+    error = RuntimeError(
+        "429 RESOURCE_EXHAUSTED: {'quotaId': 'EmbedContentRequestsPerDayPerProjectPerModel-FreeTier'}"
+    )
 
     assert ingestion_service._failure_reason(error) == (
         "Gemini embedding quota is exhausted for today. Retry tomorrow."
@@ -181,12 +176,6 @@ def test_process_document_stops_if_document_is_deleted_during_parsing(monkeypatc
     )
     monkeypatch.setattr(ingestion_service, "QdrantStore", lambda embeddings: qdrant)
     monkeypatch.setattr(ingestion_service, "GeminiEmbedding", lambda **_: object())
-    monkeypatch.setattr(
-        ingestion_service,
-        "markdown_chunker",
-        lambda _text, metadata: [SimpleNamespace(page_content="lesson", metadata={})],
-    )
-    monkeypatch.setattr(ingestion_service, "recursive_chunker", lambda docs, *args, **kwargs: docs)
 
     ingestion_service.process_document(db, record.id)
 
@@ -215,12 +204,6 @@ def test_process_document_purges_vectors_if_document_is_deleted_during_upsert(
     )
     monkeypatch.setattr(ingestion_service, "QdrantStore", lambda embeddings: qdrant)
     monkeypatch.setattr(ingestion_service, "GeminiEmbedding", lambda **_: object())
-    monkeypatch.setattr(
-        ingestion_service,
-        "markdown_chunker",
-        lambda _text, metadata: [SimpleNamespace(page_content="lesson", metadata={})],
-    )
-    monkeypatch.setattr(ingestion_service, "recursive_chunker", lambda docs, *args, **kwargs: docs)
 
     ingestion_service.process_document(db, record.id)
 

@@ -17,6 +17,7 @@ class TicketCreate(BaseModel):
     original_question: str | None = Field(default=None, max_length=10000)
     agent_answer: str | None = Field(default=None, max_length=10000)
     details: str | None = Field(default=None, max_length=10000)
+    category: str | None = Field(default=None, max_length=100)
 
     @field_validator("question")
     @classmethod
@@ -88,6 +89,7 @@ class TicketRead(BaseModel):
     question: str
     original_question: str | None = None
     agent_answer: str | None = None
+    category: str | None = None
     citations: list[dict[str, Any]] = Field(default_factory=list)
     source_message_id: uuid.UUID | None = None
     status: TicketStatus

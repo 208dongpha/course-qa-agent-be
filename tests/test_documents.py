@@ -103,14 +103,9 @@ def _seed_classes(db: Session) -> None:
 @pytest.fixture()
 def client(db_session, monkeypatch):
     # Route-level lifecycle tests exercise scheduling without calling Gemini/Qdrant.
-    from app.services import document_validation_service, ingestion_service
+    from app.services import ingestion_service
 
     monkeypatch.setattr(ingestion_service, "process_document_in_background", lambda _id: None)
-    monkeypatch.setattr(
-        document_validation_service,
-        "validate_document_relevance",
-        lambda *args, **kwargs: (True, "Mocked relevance"),
-    )
 
     def _override():
         try:
@@ -189,17 +184,7 @@ def test_upload_pdf_is_pending_approval(client, trainer_headers):
     assert result["document"]["class_id"] == class_a
 
 
-def test_trainer_upload_skips_ai_relevance_gate(client, trainer_headers, monkeypatch):
-    from app.services import document_validation_service
-
-    def fail_if_called(*args, **kwargs):
-        raise AssertionError("Relevance validation must not run for trainer uploads.")
-
-    monkeypatch.setattr(
-        document_validation_service,
-        "validate_document_relevance",
-        fail_if_called,
-    )
+def test_trainer_upload_accepts_unrelated_material(client, trainer_headers):
     class_a = _class_id(client, trainer_headers, "CS101-A")
     response = client.post(
         "/api/documents/",
@@ -214,20 +199,7 @@ def test_trainer_upload_skips_ai_relevance_gate(client, trainer_headers, monkeyp
     assert result["document"]["status"] == "pending"
 
 
-def test_admin_upload_keeps_relevance_gate(client, admin_headers, monkeypatch):
-    from app.services import document_validation_service
-
-    calls: list[str | None] = []
-
-    def reject_admin_upload(*args, **kwargs):
-        calls.append(kwargs.get("file_name"))
-        return False, "Admin relevance gate."
-
-    monkeypatch.setattr(
-        document_validation_service,
-        "validate_document_relevance",
-        reject_admin_upload,
-    )
+def test_admin_upload_accepts_unrelated_material(client, admin_headers):
     class_a = _class_id(client, admin_headers, "CS101-A")
     response = client.post(
         "/api/documents/",
@@ -238,9 +210,8 @@ def test_admin_upload_keeps_relevance_gate(client, admin_headers, monkeypatch):
 
     assert response.status_code == 201
     result = response.json()["uploaded"][0]
-    assert result["document"] is None
-    assert result["warning"] == "Admin relevance gate."
-    assert calls == ["admin-off-topic.pdf"]
+    assert result["error"] is None
+    assert result["document"]["status"] == "pending"
 
 
 def test_oversize_upload_still_rejected_at_route(client, trainer_headers, monkeypatch):
@@ -575,14 +546,6 @@ def test_failed_replacement_does_not_supersede_indexed_version(
     )
     monkeypatch.setattr(ingestion_service, "QdrantStore", lambda embeddings: qdrant)
     monkeypatch.setattr(ingestion_service, "GeminiEmbedding", lambda **_: object())
-    monkeypatch.setattr(
-        ingestion_service,
-        "markdown_chunker",
-        lambda _text, metadata: [SimpleNamespace(page_content="new", metadata={})],
-    )
-    monkeypatch.setattr(
-        ingestion_service, "recursive_chunker", lambda docs, *args, **kwargs: docs
-    )
     supersede = MagicMock()
     monkeypatch.setattr(document_service, "supersede_older_versions", supersede)
 
@@ -660,9 +623,9 @@ class _Chunk:
         self.metadata = {} if document_id is None else {"document_id": document_id}
 
 
-def _upload(client, headers, class_id, name, content=b"%PDF-1.4 x", mime="application/pdf"):
+def _upload(client, headers, class_id, name, content=b"%PDF-1.4 x", mime="application/pdf", *, replace=False):
     files = [("files", (name, content, mime))]
-    return client.post("/api/documents/", files=files, data={"class_id": class_id}, headers=headers)
+    return client.post("/api/documents/", params={"replace": replace}, files=files, data={"class_id": class_id}, headers=headers)
 
 
 def test_delete_requires_confirmation_and_purges_vectors(
@@ -823,7 +786,7 @@ def test_replace_same_name_creates_next_version_and_reindexes(
     db_session.commit()
 
     second = _upload(
-        client, trainer_headers, class_a, "syllabus.pdf", content=b"%PDF-2.0 revision"
+        client, trainer_headers, class_a, "syllabus.pdf", content=b"%PDF-2.0 revision", replace=True
     )
     second_doc = second.json()["uploaded"][0]["document"]
     assert second_doc["version"] == 2
@@ -862,9 +825,9 @@ def test_replace_versions_are_scoped_per_class(client, trainer_headers, monkeypa
     assert b1.json()["uploaded"][0]["document"]["version"] == 1
 
     # Same name uploaded again in class A: v2. Class B stays at v1.
-    a2 = _upload(client, trainer_headers, class_a, "notes.txt", b"notes a v2", "text/plain")
+    a2 = _upload(client, trainer_headers, class_a, "notes.txt", b"notes a v2", "text/plain", replace=True)
     assert a2.json()["uploaded"][0]["document"]["version"] == 2
-    b2 = _upload(client, trainer_headers, class_b, "notes.txt", b"notes b v2", "text/plain")
+    b2 = _upload(client, trainer_headers, class_b, "notes.txt", b"notes b v2", "text/plain", replace=True)
     assert b2.json()["uploaded"][0]["document"]["version"] == 2
     # Both previous rows were still pending (no chunks) → no purge needed.
     assert called == []
@@ -886,7 +849,7 @@ def test_replace_does_not_purge_old_version_during_upload(
         raise document_service.VectorPurgeError("qdrant down")
 
     monkeypatch.setattr(document_service, "purge_document_vectors", boom)
-    response = _upload(client, trainer_headers, class_a, "keep.pdf", content=b"%PDF-2.0")
+    response = _upload(client, trainer_headers, class_a, "keep.pdf", content=b"%PDF-2.0", replace=True)
     assert response.status_code == 201
     result = response.json()["uploaded"][0]
     assert result["document"]["version"] == 2
@@ -1050,3 +1013,119 @@ def test_download_reports_missing_file_as_not_found(db_session, client, trainer_
 
     assert response.status_code == 404
     assert "file" in response.json()["detail"].lower()
+
+
+def test_batch_duplicate_preserves_order_and_skips_processing(client, trainer_headers, monkeypatch):
+    class_id = _class_id(client, trainer_headers, "CS101-A")
+    parse = MagicMock(return_value={"markdown": "lesson"})
+    store = MagicMock(wraps=document_service.store_upload_file)
+    monkeypatch.setattr(ingestion_service, "_load_document", parse)
+    monkeypatch.setattr(document_service, "store_upload_file", store)
+    files = [
+        ("files", (" Slides.pdf ", b"%PDF-1", "application/pdf")),
+        ("files", ("SLIDES.PDF", b"different", "application/pdf")),
+        ("files", ("other.pdf", b"%PDF-1", "application/pdf")),
+        ("files", ("bad.pdf", b"invalid", "application/pdf")),
+    ]
+    rows = client.post("/api/documents/?force=true", headers=trainer_headers,
+                       data={"class_id": class_id}, files=files).json()["uploaded"]
+    assert [row["duplicate"] for row in rows] == [False, True, False, False]
+    assert rows[0]["document"] == rows[1]["document"]
+    assert rows[1]["error"] is None
+    assert rows[2]["document"]["id"] != rows[0]["document"]["id"]
+    assert rows[3]["error"]
+    assert store.call_count == parse.call_count == 2
+
+
+def test_duplicate_returns_latest_failed_version_only_after_scope_checks(
+    db_session, client, trainer_headers, other_trainer_headers,
+):
+    class_id = _class_id(client, trainer_headers, "CS101-A")
+    _upload(client, trainer_headers, class_id, "lesson.pdf")
+    latest = _upload(client, trainer_headers, class_id, "lesson.pdf", replace=True)
+    record = db_session.get(models.Document, uuid.UUID(latest.json()["uploaded"][0]["document"]["id"]))
+    record.file_name = "\t\u00a0Lesson.pdf\u00a0\t"
+    record.status = "failed"
+    db_session.commit()
+    existing = _upload(client, trainer_headers, class_id, "LESSON.pdf").json()["uploaded"][0]
+    assert existing["duplicate"] and existing["document"]["id"] == str(record.id)
+    assert existing["document"]["status"] == "failed"
+    denied = _upload(client, other_trainer_headers, class_id, "lesson.pdf").json()["uploaded"][0]
+    assert denied["document"] is None and not denied["duplicate"] and denied["error"]
+    invalid_target = client.post("/api/documents/", headers=trainer_headers,
+        data={"class_id": class_id, "syllabus_document_id": str(uuid.uuid4()), "unit_number": 1},
+        files={"files": ("lesson.pdf", b"%PDF-1", "application/pdf")}).json()["uploaded"][0]
+    assert invalid_target["document"] is None and not invalid_target["duplicate"]
+
+
+@pytest.mark.parametrize("reject_first", [False, True])
+def test_concurrent_uploads_share_one_document_on_postgres(monkeypatch, tmp_path, reject_first, postgres_engine):
+    """Set TEST_POSTGRES_URL to run with independent requests and real row locks."""
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+    from time import monotonic, sleep
+
+    from sqlalchemy import text
+
+    engine = postgres_engine
+    monkeypatch.setattr(settings, "document_storage_dir", tmp_path)
+
+    def sessions():
+        with Session(engine) as session:
+            yield session
+
+    entered_parser = Event()
+    release_parser = Event()
+
+    def parse(path):
+        content = path.read_text()
+        if content == "first":
+            entered_parser.set()
+            assert release_parser.wait(15)
+        return {"markdown": content}
+
+    try:
+        Base.metadata.create_all(engine)
+        with Session(engine) as session:
+            seed_database(session)
+            _seed_classes(session)
+        app.dependency_overrides[get_db] = sessions
+        client = TestClient(app)
+        headers = _login_headers(client, "teacher@academic.edu.vn", "Teacher@123")
+        class_id = _class_id(client, headers, "CS101-A")
+        monkeypatch.setattr(ingestion_service, "_load_document", parse)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            files = [("files", ("one.txt", b"first", "text/plain"))]
+            if reject_first:
+                syllabus = b"## Topic Outline\nBasics\n## Unit 1: Basics\nExample lesson"
+                files.extend(
+                    ("files", (name, syllabus, "text/markdown"))
+                    for name in ("syllabus1.md", "syllabus2.md")
+                )
+            first = pool.submit(client.post, "/api/documents/", files=files, data={"class_id": class_id}, headers=headers)
+            try:
+                assert entered_parser.wait(10)
+                second = pool.submit(_upload, client, headers, class_id, "ONE.txt", b"two")
+                deadline = monotonic() + 10
+                with engine.connect().execution_options(isolation_level="AUTOCOMMIT") as connection:
+                    while not connection.scalar(text(
+                        "SELECT EXISTS (SELECT FROM pg_stat_activity WHERE application_name = :name "
+                        "AND wait_event_type = 'Lock')"
+                    ), {"name": engine.url.query["application_name"]}):
+                        assert monotonic() < deadline, "Second upload did not wait for the class lock"
+                        sleep(0.02)
+            finally:
+                release_parser.set()
+            initial = first.result()
+            retried = second.result().json()["uploaded"][0]
+        if reject_first:
+            assert initial.status_code == 400
+            assert not retried["duplicate"]
+        else:
+            created = initial.json()["uploaded"][0]
+            assert not created["duplicate"] and retried["duplicate"]
+            assert created["document"]["id"] == retried["document"]["id"]
+        with Session(engine) as session:
+            assert session.query(models.Document).filter_by(class_id=uuid.UUID(class_id)).count() == 1
+    finally:
+        app.dependency_overrides.pop(get_db, None)

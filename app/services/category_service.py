@@ -32,6 +32,14 @@ logger = logging.getLogger(__name__)
 CATEGORY_COLLECTION = "class_categories"
 
 
+class CategoryGenerationError(RuntimeError):
+    """Raised when an AI response cannot be turned into a category tree.
+
+    Kept distinct from ``ValueError`` so the router can map genuine input
+    problems to 400 while treating this as an upstream (502) failure.
+    """
+
+
 def ensure_category_collection(client: Any) -> None:
     """Ensure the class_categories collection exists in Qdrant (AC-06)."""
     try:
@@ -298,9 +306,14 @@ def generate_categories_from_materials(
     # Parse JSON from response
     match = re.search(r"\{[\s\S]*\}", content)
     if not match:
-        raise ValueError("Failed to parse category JSON from AI response.")
+        raise CategoryGenerationError("Failed to parse category JSON from AI response.")
 
-    data = json.loads(match.group(0))
+    try:
+        data = json.loads(match.group(0))
+    except json.JSONDecodeError as exc:
+        raise CategoryGenerationError(
+            "Failed to parse category JSON from AI response."
+        ) from exc
     raw_categories = data.get("categories", [])
 
     created_level1: list[ClassCategory] = []

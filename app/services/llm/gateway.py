@@ -11,7 +11,9 @@ from typing import Any
 
 from sqlalchemy.orm import Session
 
+from app.config import settings
 from app.services import gemini_key_service, token_budget_service
+from app.services.llm import retry as retry_policy
 from app.services.llm.exceptions import LlmConnectionError
 from app.services.llm.provider import get_llm_model
 
@@ -87,11 +89,13 @@ def _text(content: Any) -> str:
 def _record_success(
     db: Session,
     resolved: gemini_key_service.ResolvedGeminiKey,
+    *,
+    model: str | None = None,
 ) -> None:
     if resolved.key is None:
         return
     try:
-        gemini_key_service.touch_key(db, resolved.key)
+        gemini_key_service.touch_key(db, resolved.key, model=model)
     except Exception:
         logger.exception("Failed to mark Gemini key %s as used.", resolved.key_id)
 
@@ -100,11 +104,13 @@ def _mark_failure(
     db: Session,
     resolved: gemini_key_service.ResolvedGeminiKey,
     error: BaseException,
+    *,
+    model: str | None = None,
 ) -> None:
     if resolved.key is None:
         return
     try:
-        gemini_key_service.mark_key_failure(db, resolved.key, error)
+        gemini_key_service.mark_key_failure(db, resolved.key, error, model=model)
     except Exception:
         logger.exception("Failed to record Gemini key failure for %s.", resolved.key_id)
 
@@ -194,10 +200,7 @@ async def astream_chat(
                     - max_output_tokens
                     - token_budget_service.settings.chat_token_safety_margin,
                 )
-                if (
-                    max_output_tokens > counter.output_limit
-                    or count > ceiling
-                ):
+                if max_output_tokens > counter.output_limit or count > ceiling:
                     raise token_budget_service.TokenBudgetError(
                         "The chat context exceeds the fallback model token budget. Please shorten the question."
                     )
@@ -250,7 +253,7 @@ async def astream_chat(
                     winner = winner or (task, resolved)
                     continue
                 last_error = error
-                _mark_failure(db, resolved, error)
+                _mark_failure(db, resolved, error, model=current_model)
                 if not key_switch:
                     raise error
                 if resolved.key_id is not None:
@@ -271,7 +274,7 @@ async def astream_chat(
                     for task in pending:
                         resolved = tasks[task]
                         last_error = timeout_error
-                        _mark_failure(db, resolved, timeout_error)
+                        _mark_failure(db, resolved, timeout_error, model=current_model)
                         if resolved.key_id is not None:
                             excluded.add(resolved.key_id)
                         attempt += 1
@@ -295,22 +298,34 @@ async def astream_chat(
 
             stream, first_text = opened
             primary = resolved
-            _record_success(db, primary)
+            _record_success(db, primary, model=current_model)
             if primary.key_id is not None:
                 _last_good_keys[gemini_key_service.model_id(current_model)] = primary.key_id
                 _busy_keys.add(primary.key_id)
 
             restart = False
+            emitted = False
             try:
                 if first_text:
+                    emitted = True
                     yield first_text
                 async for chunk in stream:
                     text = _text(getattr(chunk, "content", chunk))
                     if text:
+                        emitted = True
                         yield text
             except Exception as error:
                 last_error = error
-                _mark_failure(db, primary, error)
+                _mark_failure(db, primary, error, model=current_model)
+                # AI-186 AC-03: once a chunk has reached the client, a retry
+                # would repeat content the student has already read. Fail the
+                # turn instead of restarting the stream.
+                if emitted:
+                    logger.warning(
+                        "Gemini stream failed after the first chunk for %s; not retrying.",
+                        current_model,
+                    )
+                    raise
                 if not key_switch:
                     raise
                 if primary.key_id is not None:
@@ -340,7 +355,6 @@ def invoke_chat(
     """Synchronous non-streaming call for legacy RAG callers."""
 
     if db is None:
-        from app.config import settings
         from app.core.database import get_session_local
 
         session = get_session_local(settings.database_url)()
@@ -366,7 +380,7 @@ def invoke_chat(
                     llm = get_llm_model(model=current_model, api_key=resolved.api_key)
                     response = llm.invoke(messages)
                     answer = _text(getattr(response, "content", response))
-                    _record_success(session, resolved)
+                    _record_success(session, resolved, model=current_model)
                     if resolved.key_id is not None:
                         _last_good_keys[gemini_key_service.model_id(current_model)] = (
                             resolved.key_id
@@ -374,7 +388,7 @@ def invoke_chat(
                     return answer
                 except Exception as error:
                     last_error = error
-                    _mark_failure(session, resolved, error)
+                    _mark_failure(session, resolved, error, model=current_model)
                     if not _auto_switch_enabled(session, auto_switch):
                         raise
                     if resolved.key_id is None:
@@ -401,7 +415,6 @@ async def ainvoke_chat(
     """Non-streaming call for RAG/condensation with the same key rotation."""
 
     if db is None:
-        from app.config import settings
         from app.core.database import get_session_local
 
         session = get_session_local(settings.database_url)()
@@ -429,11 +442,32 @@ async def ainvoke_chat(
                     break
                 try:
                     llm = get_llm_model(model=current_model, api_key=resolved.api_key)
-                    response = await asyncio.wait_for(
-                        llm.ainvoke(messages), timeout=min(remaining, 30.0)
-                    )
+                    call_timeout = min(remaining, 30.0)
+
+                    async def _invoke(_llm=llm, _timeout=call_timeout):
+                        return await asyncio.wait_for(_llm.ainvoke(messages), timeout=_timeout)
+
+                    # AI-186: a transient 429/500/503 on the same key is retried
+                    # with backoff before the key is rotated or the call fails.
+                    stats = retry_policy.RetryStats()
+                    try:
+                        response = await retry_policy.call_with_retries(
+                            _invoke,
+                            stats=stats,
+                            max_wait_seconds=min(
+                                settings.llm_retry_max_wait_seconds, max(remaining, 0.0)
+                            ),
+                        )
+                    finally:
+                        if stats.retries:
+                            logger.info(
+                                "LLM invoke retried %d time(s) for %s: %s",
+                                stats.retries,
+                                current_model,
+                                stats.as_dict(),
+                            )
                     answer = _text(getattr(response, "content", response))
-                    _record_success(session, resolved)
+                    _record_success(session, resolved, model=current_model)
                     if resolved.key_id is not None:
                         _last_good_keys[gemini_key_service.model_id(current_model)] = (
                             resolved.key_id
@@ -441,7 +475,7 @@ async def ainvoke_chat(
                     return answer
                 except Exception as error:
                     last_error = error
-                    _mark_failure(session, resolved, error)
+                    _mark_failure(session, resolved, error, model=current_model)
                     if not _auto_switch_enabled(session, auto_switch):
                         raise
                     if resolved.key_id is None:

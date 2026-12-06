@@ -18,9 +18,11 @@ def owned_answer(db: Session, user: User, message_id: uuid.UUID) -> ChatMessage:
     if user.role.name != "STUDENT":
         raise HTTPException(403, "Only students can give answer feedback.")
     message = db.scalar(
-        select(ChatMessage).join(ChatSession)
+        select(ChatMessage)
+        .join(ChatSession)
         .where(ChatMessage.id == message_id, ChatSession.user_id == user.id)
-        .with_for_update(of=ChatMessage).execution_options(populate_existing=True)
+        .with_for_update(of=ChatMessage)
+        .execution_options(populate_existing=True)
     )
     if message is None:
         raise HTTPException(404, "Message not found.")
@@ -29,7 +31,9 @@ def owned_answer(db: Session, user: User, message_id: uuid.UUID) -> ChatMessage:
     return message
 
 
-def create_answer_ticket(db: Session, user: User, message_id: uuid.UUID, details: str | None) -> tuple[Ticket, bool]:
+def create_answer_ticket(
+    db: Session, user: User, message_id: uuid.UUID, details: str | None, category: str | None = None
+) -> tuple[Ticket, bool]:
     """Snapshot a negatively rated answer into one ticket.
 
     Return the ticket and whether this call created it; confirmed retries reuse
@@ -41,15 +45,21 @@ def create_answer_ticket(db: Session, user: User, message_id: uuid.UUID, details
         return existing, False
     if answer.feedback != "not_helpful":
         raise HTTPException(409, "Save Not helpful feedback before creating a ticket.")
-    question = db.get(ChatMessage, answer.parent_message_id) if answer.parent_message_id else None
-    if question is None or question.role != "USER" or question.session_id != answer.session_id:
+    original_question = answer.original_question
+    if original_question is None:
         raise HTTPException(409, "The original question could not be identified.")
     try:
         ticket = create_student_ticket(
-            db, student=user, class_id=answer.session.class_id,
-            question=question.content, original_question=question.content,
-            agent_answer=answer.content, citations=answer.citations or [],
-            source_message_id=message_id, details=details,
+            db,
+            student=user,
+            class_id=answer.session.class_id,
+            question=original_question,
+            original_question=original_question,
+            agent_answer=answer.content,
+            citations=answer.citations or [],
+            source_message_id=message_id,
+            details=details,
+            category=category,
         )
     except IntegrityError as error:
         db.rollback()

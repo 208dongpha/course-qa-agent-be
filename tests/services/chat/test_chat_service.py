@@ -86,7 +86,14 @@ def test_stream_chat_emits_tokens_citations_and_done(monkeypatch) -> None:
                 content='["How does backpropagation update weights?", "Which activation functions are common?"]'
             )
 
-    _patch_curriculum(monkeypatch)
+    async def scope(**kwargs):
+        return chat_service.decision_service.ScopeDecision(search_query_en="neural network layers")
+
+    retrieval = MagicMock(return_value=_curriculum_decision())
+    citations = MagicMock(wraps=rag_service.cited_page_citations)
+    monkeypatch.setattr(chat_service, "_resolve_scope_decision", scope)
+    monkeypatch.setattr(chat_retrieval_service, "retrieve_for_chat", retrieval)
+    monkeypatch.setattr(rag_service, "cited_page_citations", citations)
 
     events = asyncio.run(
         _collect(
@@ -154,6 +161,9 @@ def test_stream_chat_emits_tokens_citations_and_done(monkeypatch) -> None:
     assert "A neural network contains connected layers." in rendered_prompt
     assert "Explain neural networks." in rendered_prompt
     assert "Every factual claim must end with the matching source marker" in rendered_prompt
+    assert retrieval.call_args.kwargs["search_query_en"] == "neural network layers"
+    assert citations.call_args.kwargs["question"] == "Explain neural networks.\nneural network layers"
+
 
 
 def test_confident_out_of_scope_skips_retrieval(monkeypatch) -> None:
@@ -374,8 +384,25 @@ def _no_source_decision() -> rag_service.RetrievalDecision:
     )
 
 
-def test_stream_chat_fails_closed_when_slides_and_web_have_no_evidence(monkeypatch) -> None:
+@pytest.mark.parametrize(
+    ("english", "external", "expected"),
+    [
+        ("transformer attention", "transformer overview", "transformer attention"),
+        (None, "transformer overview", "transformer overview"),
+        (None, None, "What is a transformer?"),
+    ],
+)
+def test_stream_chat_fails_closed_when_slides_and_web_have_no_evidence(
+    monkeypatch, english, external, expected
+) -> None:
     """Low-zone CORE questions try the web; with no source at all the model is never called."""
+
+    async def scope(**kwargs):
+        return chat_service.decision_service.ScopeDecision(
+            search_query_en=english, external_search_query=external
+        )
+
+    monkeypatch.setattr(chat_service, "_resolve_scope_decision", scope)
 
     class ExplodingModel:
         async def astream(self, messages):
@@ -412,7 +439,7 @@ def test_stream_chat_fails_closed_when_slides_and_web_have_no_evidence(monkeypat
     assert events[1][1] == {"stage": "searching", "message": "Searching class materials"}
     assert events[2][1] == {"stage": "searching", "message": "Searching the web"}
     assert events[3][1] == {"text": rag_service.NO_SOURCE_MESSAGE}
-    assert searched == ["What is a transformer?"]
+    assert searched == [expected]
     assert events[4][1]["used_web_search"] is True
 
 
@@ -499,3 +526,162 @@ def test_stream_chat_generates_suggestions_after_the_answer_completes(monkeypatc
     assert captured["answer"] == "Answer [1]."
     assert captured["question"] == "Explain neural networks."
     assert captured["history"] == chat_service.chat_context_service.format_history_context([])
+
+
+@pytest.mark.parametrize(
+    ("message", "expected"),
+    [
+        (
+            "What is the capital of France?",
+            (
+                "This question appears to be outside the scope of this class. "
+                "Please ask a question related to the course subject."
+            ),
+        ),
+        (
+            "Thủ đô của Pháp là gì?",
+            (
+                "Câu hỏi này có vẻ nằm ngoài phạm vi của lớp học này. "
+                "Vui lòng đặt câu hỏi liên quan đến môn học."
+            ),
+        ),
+    ],
+)
+def test_out_of_scope_message_uses_query_language(monkeypatch, message, expected) -> None:
+    async def scope(**kwargs):
+        return chat_service.decision_service.ScopeDecision(
+            verdict=chat_service.decision_service.ScopeVerdict.OUT_OF_SCOPE.value,
+            confidence=0.99,
+            is_related_tech=False,
+        )
+
+    monkeypatch.setattr(chat_service, "_resolve_scope_decision", scope)
+    monkeypatch.setattr(chat_service, "decision_service", chat_service.decision_service)
+
+    events = asyncio.run(
+        _collect(
+            stream_chat(
+                db=MagicMock(),
+                message=message,
+                class_id="class-a",
+                model=MagicMock(),
+                timeout_seconds=2,
+            )
+        )
+    )
+
+    token = next(data["text"] for event, data in events if event == "token")
+    assert token == expected
+
+
+@pytest.mark.parametrize(
+    ("message", "expected"),
+    [
+        (
+            "What is a transformer?",
+            (
+                "I could not find this question in your class materials, and the Internet "
+                "search agent did not return a usable source. Please rephrase the question "
+                "or ask your trainer to add the missing material."
+            ),
+        ),
+        (
+            "Transformer là gì?",
+            (
+                "Tôi không tìm thấy câu hỏi này trong tài liệu của lớp, và tìm kiếm Internet "
+                "không trả về nguồn phù hợp. Vui lòng diễn đạt lại câu hỏi hoặc đề nghị "
+                "giảng viên bổ sung tài liệu còn thiếu."
+            ),
+        ),
+    ],
+)
+def test_no_source_fallback_uses_query_language(monkeypatch, message, expected) -> None:
+    async def scope(**kwargs):
+        return chat_service.decision_service.ScopeDecision()
+
+    class ExplodingModel:
+        async def astream(self, messages):
+            raise AssertionError("model must not run without a source")
+            yield  # pragma: no cover
+
+    monkeypatch.setattr(chat_service, "_resolve_scope_decision", scope)
+    monkeypatch.setattr(
+        chat_retrieval_service,
+        "retrieve_for_chat",
+        lambda *args, **kwargs: _no_source_decision(),
+    )
+    monkeypatch.setattr(rag_service, "search_internet", lambda question: [])
+
+    events = asyncio.run(
+        _collect(
+            stream_chat(
+                db=MagicMock(),
+                message=message,
+                class_id="class-a",
+                model=ExplodingModel(),
+                timeout_seconds=2,
+            )
+        )
+    )
+
+    token = next(data["text"] for event, data in events if event == "token")
+    assert token == expected
+
+
+@pytest.mark.parametrize(
+    ("message", "expected"),
+    [
+        (
+            "Explain neural networks.",
+            "The answer could not be generated. Please try again.",
+        ),
+        (
+            "Giải thích mạng neural.",
+            "Không thể tạo câu trả lời. Vui lòng thử lại.",
+        ),
+    ],
+)
+def test_provider_failure_uses_query_language(monkeypatch, message, expected) -> None:
+    class BrokenModel:
+        async def astream(self, messages):
+            raise RuntimeError("provider unavailable")
+            yield  # pragma: no cover
+
+    _patch_curriculum(monkeypatch)
+
+    events = asyncio.run(
+        _collect(
+            stream_chat(
+                db=MagicMock(),
+                message=message,
+                class_id="class-a",
+                model=BrokenModel(),
+                timeout_seconds=2,
+            )
+        )
+    )
+
+    error = next(data["message"] for event, data in events if event == "error")
+    assert error == expected
+
+
+@pytest.mark.parametrize(
+    ("key", "message", "expected"),
+    [
+        (
+            "no_course_evidence",
+            "Không có tài liệu.",
+            (
+                "Tôi không tìm thấy đủ thông tin hỗ trợ trong tài liệu đã được lập chỉ mục "
+                "của lớp này. Vui lòng diễn đạt lại câu hỏi hoặc đề nghị giảng viên bổ sung tài liệu."
+            ),
+        ),
+        (
+            "no_class_documents",
+            "No documents.",
+            "The instructor has not uploaded any materials for this course yet.",
+        ),
+    ],
+)
+def test_fixed_no_materials_messages_are_localized(key, message, expected) -> None:
+    assert chat_service.language_service.localized_fixed_message(key, message) == expected

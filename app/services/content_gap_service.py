@@ -2,20 +2,25 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import re
+import threading
 import uuid
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
 
 from langchain_core.messages import HumanMessage, SystemMessage
-from sqlalchemy import func
+from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
 
 from app.models.category import ClassCategory
-from app.models.chat import ChatMessage, ChatSession
+from app.models.chat import ChatMessage, ChatSession, ChatWebConsent
+from app.models.content_gap_cache import ContentGapDashboardCache
 from app.models.course import Class, Enrollment
+from app.models.document import SyllabusUnit
+from app.models.ticket import Ticket
 from app.schemas.content_gap import (
     ContentGapDashboardResponse,
     ContentGapQuestion,
@@ -25,13 +30,181 @@ from app.schemas.content_gap import (
     QuestionPattern,
     StudentWeaknessProfile,
 )
+from app.services import content_gap_synthesis
+from app.services.chat_consent_index import ConsentIndex, build_consent_index
 from app.services.llm.provider import get_llm_model
 
 logger = logging.getLogger(__name__)
 
-# In-memory cache for dashboard responses: class_id -> (cached_at, response)
-_DASHBOARD_CACHE: dict[uuid.UUID, tuple[datetime, ContentGapDashboardResponse]] = {}
+# L1 in-memory cache for dashboard responses: (class_id, days) -> (cached_at, response)
+_DASHBOARD_CACHE: dict[tuple[uuid.UUID, int], tuple[datetime, ContentGapDashboardResponse]] = {}
+_DASHBOARD_CACHE_FINGERPRINTS: dict[tuple[uuid.UUID, int], str] = {}
+_CLASS_COMPUTE_LOCKS: dict[tuple[uuid.UUID, int], threading.Lock] = {}
+_CLASS_LOCKS_GUARD = threading.Lock()
 CACHE_TTL_SECONDS = 1800  # 30 minutes
+
+
+def _get_class_lock(class_id: uuid.UUID, days: int = 30) -> threading.Lock:
+    key = (class_id, days)
+    with _CLASS_LOCKS_GUARD:
+        lock = _CLASS_COMPUTE_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _CLASS_COMPUTE_LOCKS[key] = lock
+        return lock
+
+# Strict-chat refusal text; the dashboard must not count it as a material answer.
+_NO_EVIDENCE_PREFIX = "I could not find enough evidence in this class's materials"
+
+
+def _message_time(message: ChatMessage) -> float:
+    value = message.created_at
+    if value is None:
+        return 0.0
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=UTC)
+    return value.timestamp()
+
+
+def _pedagogy_from_trace(message: ChatMessage | None) -> str | None:
+    if message is None:
+        return None
+    for item in message.trace or []:
+        if isinstance(item, str) and item.startswith("pedagogy:"):
+            return item.split(":", 1)[1]
+    return None
+
+
+def _is_refusal(message: ChatMessage | None) -> bool:
+    """True only when server metadata identifies a refused/no-evidence turn."""
+
+    if message is None:
+        return False
+    if getattr(message, "excluded_from_context", False):
+        return True
+    trace = message.trace or []
+    if any(
+        isinstance(item, str)
+        and item.startswith(
+            ("Scope gate: out of scope", "Class materials: none uploaded")
+        )
+        for item in trace
+    ):
+        return True
+    return (message.content or "").strip().startswith(_NO_EVIDENCE_PREFIX)
+
+
+def _content_gap_turns(
+    messages: list[ChatMessage],
+    consents: ConsentIndex,
+    *,
+    owner_id: uuid.UUID,
+) -> list[dict[str, Any]]:
+    """Group answers by their original USER prompt, never by raw adjacency."""
+
+    ordered = list(messages)
+    children: dict[uuid.UUID, list[ChatMessage]] = {}
+    for item in ordered:
+        if item.parent_message_id:
+            children.setdefault(item.parent_message_id, []).append(item)
+
+    used: set[uuid.UUID] = set()
+    turns: list[dict[str, Any]] = []
+    for index, user in enumerate(ordered):
+        if user.role != "USER" or user.id in used:
+            continue
+
+        course_candidates = [
+            child
+            for child in children.get(user.id, [])
+            if child.role == "ASSISTANT" and not child.used_web_search
+        ]
+        course = min(course_candidates, key=_message_time) if course_candidates else None
+        web: ChatMessage | None = None
+
+        if course is not None:
+            # Strict branch: the web answer must be a child of this course
+            # answer and a consumed consent must carry both exact IDs.
+            web_candidates = [
+                child
+                for child in children.get(course.id, [])
+                if child.role == "ASSISTANT"
+                and child.used_web_search
+                and consents.is_consumed(course.id, child.id)
+            ]
+            web = min(web_candidates, key=_message_time) if web_candidates else None
+        else:
+            # A direct USER-parent legacy web answer is still valid even when
+            # another USER message was interleaved before it. Adjacency is only
+            # for old rows that carry no parent link at all.
+            direct_legacy_web_candidates = [
+                child
+                for child in children.get(user.id, [])
+                if child.role == "ASSISTANT"
+                and child.used_web_search
+                and not consents.web_has_consent(child.id)
+            ]
+            if direct_legacy_web_candidates:
+                web = min(direct_legacy_web_candidates, key=_message_time)
+            else:
+                following = ordered[index + 1] if index + 1 < len(ordered) else None
+                if (
+                    following is not None
+                    and following.role == "ASSISTANT"
+                    and following.parent_message_id is None
+                ):
+                    if following.used_web_search:
+                        if not consents.web_has_consent(following.id):
+                            web = following
+                    else:
+                        course = following
+
+        chosen = web or course
+        if chosen is None or chosen.id in used:
+            continue
+        if web is None and _is_refusal(course):
+            continue
+
+        used.add(user.id)
+        used.add(chosen.id)
+        if course is not None:
+            used.add(course.id)
+
+        answered_at = chosen.created_at or user.created_at or datetime.now(UTC)
+        turns.append(
+            {
+                "user_id": owner_id,
+                "answer_id": str(chosen.id),
+                "question": (user.content or "").strip(),
+                "answered_at": answered_at,
+                "is_web": web is not None,
+                "pedagogy": _pedagogy_from_trace(web or course),
+                # AI-196: the cited document IDs let the digest attribute a turn
+                # to a syllabus unit when the material was explicitly linked.
+                "document_ids": _cited_document_ids(chosen),
+            }
+        )
+    return turns
+
+
+def _cited_document_ids(message: ChatMessage | None) -> list[str]:
+    """Document IDs the answer cited, for unit attribution (AI-196).
+
+    Citations are stored as ``asdict(Source)`` dicts; only ``document_id`` is
+    read here. A missing or malformed citation list yields no IDs rather than
+    failing the whole digest.
+    """
+
+    if message is None:
+        return []
+    ids: list[str] = []
+    for citation in message.citations or []:
+        if not isinstance(citation, dict):
+            continue
+        document_id = citation.get("document_id")
+        if isinstance(document_id, str) and document_id and document_id not in ids:
+            ids.append(document_id)
+    return ids
 
 
 def _match_category_for_question(question_text: str, categories: list[ClassCategory]) -> uuid.UUID | None:
@@ -159,7 +332,7 @@ Synthesize these questions into 1 to 4 distinct recurring learning themes (Quest
 For each theme, provide:
 - "pattern": A concise, natural summary title in Vietnamese describing what students are struggling with or asking.
 - "pedagogical_category": Exactly one of ["In-Scope Comparison", "Practical Implementation", "Troubleshooting & Edge Cases", "Foundational Concepts"].
-- "scope_type": Either "core_curriculum" (concepts standardly expected in the course syllabus for {category_name}) OR "enrichment" (extracurricular curiosity, advanced 3D graphics libraries like Vulkan, third-party frameworks, or external language comparisons like Python, Java, Rust, or other languages not required by core syllabus).
+- "scope_type": Either "core_curriculum" (concepts standardly expected in the course syllabus for {category_name}) OR "enrichment" (extracurricular curiosity, optional advanced topics, or external technologies clearly outside the core syllabus of {category_name}).
 - "sample_question": The most representative question from the input list.
 - "suggested_action": A concrete, practical recommendation for the instructor.
   * If scope_type is "core_curriculum": specify what to add to "tài liệu bài giảng" or "tài liệu lab" (e.g. diagrams, step-by-step code examples).
@@ -246,9 +419,8 @@ Return ONLY a valid JSON object matching this schema:
             raw_scope = str(p_data.get("scope_type", "")).lower()
             sample_text = f"{pat_name} {sample_q}".lower()
             enrichment_keywords = [
-                "vulkan", "opengl", "directx", "unreal", "game engine", "thư viện đồ họa",
-                "ngôn ngữ khác", "ngôn ngữ lập trình khác", "ngoài đề cương", "ngoài giáo trình",
-                "python", "java", "c#", "rust", "golang", "external language",
+                "ngoài đề cương", "ngoài giáo trình", "beyond syllabus", "extracurricular",
+                "optional reading", "mở rộng ngoài khóa",
             ]
             is_enrichment = raw_scope == "enrichment" or any(kw in sample_text for kw in enrichment_keywords)
             scope_type = "enrichment" if is_enrichment else "core_curriculum"
@@ -419,9 +591,8 @@ def _synthesize_topic_pedagogy_fallback(
             sample_q = min(q_list, key=lambda s: len(s) if len(s) > 10 else 999)
             text_to_check = f"{b_data['pattern']} {sample_q}".lower()
             enrichment_keywords = [
-                "vulkan", "opengl", "directx", "unreal", "game engine", "thư viện đồ họa",
-                "ngôn ngữ khác", "ngôn ngữ lập trình khác", "ngoài đề cương", "ngoài giáo trình",
-                "python", "java", "c#", "rust", "golang", "external language",
+                "ngoài đề cương", "ngoài giáo trình", "beyond syllabus", "extracurricular",
+                "optional reading", "mở rộng ngoài khóa",
             ]
             is_enrichment = any(kw in text_to_check for kw in enrichment_keywords)
             scope_type = "enrichment" if is_enrichment else "core_curriculum"
@@ -518,15 +689,8 @@ def _synthesize_topic_pedagogy(
             ),
         )
 
-    # 1. Dynamic AI synthesis (Detailed, course-specific insights, zero hardcoding)
-    ai_result = _synthesize_topic_pedagogy_ai(category_name, questions)
-    if ai_result is not None:
-        return ai_result
-
-    # 2. Resilient fallback using chat-time tags / signals (Zero extra requests)
-    return _synthesize_topic_pedagogy_fallback(category_name, questions)
-
-    # 3. Universal linguistic fallback (zero domain-specific hardcoded keywords)
+    # Use deterministic 0ms synthesis for legacy topic profiles; the active
+    # Content Gap dashboard uses the single batched AI call in content_gap_synthesis.
     return _synthesize_topic_pedagogy_fallback(category_name, questions)
 
 
@@ -858,19 +1022,186 @@ def _get_illustrative_preview(
     )
 
 
+def _dashboard_fingerprint(
+    db: Session,
+    class_id: uuid.UUID,
+    since: datetime,
+    *,
+    days: int = 30,
+) -> str:
+    """Cheap DB snapshot SHA-256 fingerprint so chats, tickets, materials, or enrollment changes bust cache immediately."""
+
+    chat_count, latest_chat = (
+        db.query(func.count(ChatMessage.id), func.max(ChatMessage.created_at))
+        .join(ChatSession, ChatMessage.session_id == ChatSession.id)
+        .filter(ChatSession.class_id == class_id, ChatMessage.created_at >= since)
+        .one()
+    )
+    active_tickets = (
+        db.query(Ticket.id, Ticket.status, Ticket.category)
+        .filter(
+            Ticket.class_id == class_id,
+            Ticket.status.notin_(("RESOLVED", "EXPIRED")),
+        )
+        .order_by(Ticket.id.asc())
+        .all()
+    )
+    unit_count = (
+        db.query(func.count(SyllabusUnit.id))
+        .filter(SyllabusUnit.class_id == class_id)
+        .scalar()
+        or 0
+    )
+    enrolled_count = (
+        db.query(func.count(Enrollment.id))
+        .filter(Enrollment.class_id == class_id, Enrollment.status == "ACTIVE")
+        .scalar()
+        or 0
+    )
+    unit_materials = content_gap_synthesis.load_unit_latest_material_times(db, class_id)
+    snapshot = {
+        "schema_v": 2,
+        "days": int(days),
+        "chat_count": int(chat_count or 0),
+        "latest_chat": latest_chat.isoformat() if latest_chat else None,
+        "active_tickets": [[str(tid), status, cat] for tid, status, cat in active_tickets],
+        "unit_count": int(unit_count),
+        "enrolled_count": int(enrolled_count),
+        "unit_materials": {
+            str(u_num): ts.isoformat() for u_num, ts in sorted(unit_materials.items())
+        },
+    }
+    raw = json.dumps(snapshot, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def _read_db_cache(
+    db: Session,
+    class_id: uuid.UUID,
+    days: int,
+    fingerprint: str,
+    now: datetime,
+) -> ContentGapDashboardResponse | None:
+    """L2 persistent DB cache lookup so restarts never force redundant Gemini calls."""
+
+    try:
+        row = (
+            db.query(ContentGapDashboardCache)
+            .filter(
+                ContentGapDashboardCache.class_id == class_id,
+                ContentGapDashboardCache.window_days == days,
+            )
+            .first()
+        )
+        if row is None or row.fingerprint != fingerprint:
+            return None
+        computed_at = row.computed_at
+        if computed_at.tzinfo is None:
+            computed_at = computed_at.replace(tzinfo=UTC)
+        if (now - computed_at).total_seconds() >= CACHE_TTL_SECONDS:
+            return None
+        return ContentGapDashboardResponse.model_validate_json(row.payload_json)
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("Content gap L2 DB cache read skipped: %s", exc)
+        return None
+
+
+def _write_db_cache(
+    db: Session,
+    class_id: uuid.UUID,
+    days: int,
+    fingerprint: str,
+    response: ContentGapDashboardResponse,
+    now: datetime,
+) -> None:
+    """Upsert synthesized dashboard snapshot into persistent L2 DB cache."""
+
+    try:
+        payload = response.model_dump_json()
+        with db.begin_nested():
+            row = (
+                db.query(ContentGapDashboardCache)
+                .filter(
+                    ContentGapDashboardCache.class_id == class_id,
+                    ContentGapDashboardCache.window_days == days,
+                )
+                .first()
+            )
+            if row is None:
+                db.add(
+                    ContentGapDashboardCache(
+                        class_id=class_id,
+                        window_days=days,
+                        fingerprint=fingerprint,
+                        payload_json=payload,
+                        computed_at=now,
+                    )
+                )
+            else:
+                row.fingerprint = fingerprint
+                row.payload_json = payload
+                row.computed_at = now
+        db.commit()
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("Content gap L2 DB cache write skipped: %s", exc)
+
+
 def compute_content_gap_dashboard(
     db: Session,
     class_id: uuid.UUID,
     force_refresh: bool = False,
+    days: int = 30,
 ) -> ContentGapDashboardResponse:
-    """Compute deduplicated content gap dashboard with questions grouped by reason (AI-91)."""
+    """Compute deduplicated content gap dashboard with L1+L2 caching and singleflight locking (AI-91)."""
+    window_days = max(1, min(365, int(days or 30)))
+    cache_key = (class_id, window_days)
     now = datetime.now(UTC)
+    window_start = now - timedelta(days=window_days)
+    fingerprint = _dashboard_fingerprint(db, class_id, window_start, days=window_days)
 
-    # Check in-memory cache
-    if not force_refresh and class_id in _DASHBOARD_CACHE:
-        cached_at, cached_resp = _DASHBOARD_CACHE[class_id]
-        if (now - cached_at).total_seconds() < CACHE_TTL_SECONDS:
+    # Fast-path L1 RAM cache hit (unlocked)
+    if not force_refresh and cache_key in _DASHBOARD_CACHE:
+        cached_at, cached_resp = _DASHBOARD_CACHE[cache_key]
+        cached_fp = _DASHBOARD_CACHE_FINGERPRINTS.get(cache_key)
+        if cached_fp == fingerprint and (now - cached_at).total_seconds() < CACHE_TTL_SECONDS:
             return cached_resp
+
+    # Singleflight per (class, window): concurrent requests wait for the first computation
+    # and reuse its cached result instead of firing duplicate Gemini calls.
+    with _get_class_lock(class_id, window_days):
+        now = datetime.now(UTC)
+        if not force_refresh and cache_key in _DASHBOARD_CACHE:
+            cached_at, cached_resp = _DASHBOARD_CACHE[cache_key]
+            cached_fp = _DASHBOARD_CACHE_FINGERPRINTS.get(cache_key)
+            if cached_fp == fingerprint and (now - cached_at).total_seconds() < CACHE_TTL_SECONDS:
+                return cached_resp
+        if not force_refresh:
+            db_cached = _read_db_cache(db, class_id, window_days, fingerprint, now)
+            if db_cached is not None:
+                _DASHBOARD_CACHE[cache_key] = (now, db_cached)
+                _DASHBOARD_CACHE_FINGERPRINTS[cache_key] = fingerprint
+                return db_cached
+        return _compute_content_gap_dashboard_uncached(
+            db,
+            class_id,
+            now=now,
+            window_start=window_start,
+            window_days=window_days,
+            fingerprint=fingerprint,
+        )
+
+
+def _compute_content_gap_dashboard_uncached(
+    db: Session,
+    class_id: uuid.UUID,
+    *,
+    now: datetime,
+    window_start: datetime,
+    window_days: int,
+    fingerprint: str,
+) -> ContentGapDashboardResponse:
+    """Internal uncached computation executed under the per-class singleflight lock."""
+    cache_key = (class_id, window_days)
 
     # 1. Enrolled student count
     enrolled_count = (
@@ -901,23 +1232,48 @@ def compute_content_gap_dashboard(
             )
         ]
 
-    # 3. Fetch past 30 days of chat messages for this class
-    thirty_days_ago = now - timedelta(days=30)
+    # 3. Fetch chat messages in the selected lookback window for this class
     chat_rows = (
         db.query(ChatMessage, ChatSession)
         .join(ChatSession, ChatMessage.session_id == ChatSession.id)
         .filter(
             ChatSession.class_id == class_id,
-            ChatMessage.created_at >= thirty_days_ago,
+            ChatMessage.created_at >= window_start,
         )
         .order_by(ChatMessage.created_at.asc())
         .all()
     )
 
-    # If there are insufficient real chat messages, return illustrative data
+    # If there are no real chat messages in this window yet, return clean empty
+    # topic telemetry (no hardcoded C++ fake preview!) while still synthesizing
+    # real active tickets & syllabus units.
     if len(chat_rows) == 0:
-        response = _get_illustrative_preview(class_id, categories, enrolled_count)
-        _DASHBOARD_CACHE[class_id] = (now, response)
+        unit_metrics, synthesized_issues, has_real_data = (
+            content_gap_synthesis.build_unit_metrics_and_issues(
+                db,
+                class_id=class_id,
+                course_name=cls_name,
+                chat_turns=[],
+                enrolled_count=enrolled_count,
+            )
+        )
+        response = ContentGapDashboardResponse(
+            class_id=class_id,
+            window_days=window_days,
+            total_web_fallbacks=0,
+            total_material_answers=0,
+            overall_coverage_rate=100.0,
+            critical_topics_count=0,
+            total_students_enrolled=enrolled_count,
+            topics=[],
+            unit_metrics=unit_metrics,
+            issues=synthesized_issues,
+            has_real_data=has_real_data,
+            last_updated_at=now,
+        )
+        _DASHBOARD_CACHE[cache_key] = (now, response)
+        _DASHBOARD_CACHE_FINGERPRINTS[cache_key] = fingerprint
+        _write_db_cache(db, class_id, window_days, fingerprint, response, now)
         return response
 
     # 4. Pair USER prompt with ASSISTANT reply
@@ -930,7 +1286,9 @@ def compute_content_gap_dashboard(
     cat_mat_keys: dict[uuid.UUID, set[tuple[uuid.UUID, str]]] = {cat.id: set() for cat in categories}
     cat_web_students: dict[uuid.UUID, set[uuid.UUID]] = {cat.id: set() for cat in categories}
     cat_questions: dict[uuid.UUID, list[tuple[uuid.UUID, str, str, datetime]]] = {cat.id: [] for cat in categories}
-    cat_all_questions: dict[uuid.UUID, list[tuple[uuid.UUID, str, str, datetime, bool]]] = {cat.id: [] for cat in categories}
+    cat_all_questions: dict[
+        uuid.UUID, list[tuple[uuid.UUID, str, str, datetime, bool, str | None]]
+    ] = {cat.id: [] for cat in categories}
     cat_mat_count: dict[uuid.UUID, int] = {cat.id: 0 for cat in categories}
 
     sessions: dict[uuid.UUID, list[ChatMessage]] = {}
@@ -939,37 +1297,69 @@ def compute_content_gap_dashboard(
         sessions.setdefault(sess.id, []).append(msg)
         session_users[sess.id] = sess.user_id
 
+    session_ids = list(sessions)
+    message_ids = {msg.id for msgs in sessions.values() for msg in msgs}
+    consent_rows = (
+        db.query(
+            ChatWebConsent.session_id,
+            ChatWebConsent.user_id,
+            ChatWebConsent.assistant_message_id,
+            ChatWebConsent.web_message_id,
+            ChatWebConsent.status,
+        )
+        .filter(
+            ChatWebConsent.session_id.in_(session_ids),
+            or_(
+                ChatWebConsent.assistant_message_id.in_(message_ids),
+                ChatWebConsent.web_message_id.in_(message_ids),
+            ),
+        )
+        .all()
+    )
+    consents_by_session: dict[uuid.UUID, list] = {}
+    for consent in consent_rows:
+        consents_by_session.setdefault(consent.session_id, []).append(consent)
+
+    all_turns: list[dict[str, Any]] = []
     for sess_id, msgs in sessions.items():
-        user_id = session_users[sess_id]
-        for i in range(len(msgs) - 1):
-            curr_msg = msgs[i]
-            next_msg = msgs[i + 1]
-            if curr_msg.role == "USER" and next_msg.role == "ASSISTANT":
-                date_str = next_msg.created_at.strftime("%Y-%m-%d")
-                is_web = bool(next_msg.used_web_search)
-                question_text = curr_msg.content.strip()
-
-                # Extract chat-time pedagogy tag from assistant trace if present
-                pedagogy_tag = None
-                if next_msg.trace:
-                    for t in next_msg.trace:
-                        if isinstance(t, str) and t.startswith("pedagogy:"):
-                            pedagogy_tag = t.split(":", 1)[1]
-                            break
-
-                # Match question to best category dynamically via token & semantic overlap
-                best_cat_id = _match_category_for_question(question_text, categories)
-
-                if best_cat_id:
-                    dedup_key = (user_id, date_str)
-                    cat_all_questions[best_cat_id].append((user_id, str(next_msg.id), question_text, next_msg.created_at, is_web, pedagogy_tag))
-                    if is_web:
-                        cat_web_keys[best_cat_id].add(dedup_key)
-                        cat_web_students[best_cat_id].add(user_id)
-                        cat_questions[best_cat_id].append((user_id, str(next_msg.id), question_text, next_msg.created_at))
-                    else:
-                        cat_mat_keys[best_cat_id].add(dedup_key)
-                        cat_mat_count[best_cat_id] += 1
+        owner_id = session_users[sess_id]
+        consent_index = build_consent_index(
+            row for row in consents_by_session.get(sess_id, []) if row.user_id == owner_id
+        )
+        for turn in _content_gap_turns(
+            msgs,
+            consent_index,
+            owner_id=owner_id,
+        ):
+            all_turns.append(turn)
+            user_id = turn["user_id"]
+            answered_at = turn["answered_at"]
+            date_str = answered_at.strftime("%Y-%m-%d") if answered_at else ""
+            is_web = bool(turn["is_web"])
+            question_text = turn["question"]
+            best_cat_id = _match_category_for_question(question_text, categories)
+            if not best_cat_id:
+                continue
+            dedup_key = (user_id, date_str)
+            cat_all_questions[best_cat_id].append(
+                (
+                    user_id,
+                    turn["answer_id"],
+                    question_text,
+                    answered_at,
+                    is_web,
+                    turn["pedagogy"],
+                )
+            )
+            if is_web:
+                cat_web_keys[best_cat_id].add(dedup_key)
+                cat_web_students[best_cat_id].add(user_id)
+                cat_questions[best_cat_id].append(
+                    (user_id, turn["answer_id"], question_text, answered_at)
+                )
+            else:
+                cat_mat_keys[best_cat_id].add(dedup_key)
+                cat_mat_count[best_cat_id] += 1
 
     # 5. Build Topic Reports
     topic_reports: list[ContentGapTopicReport] = []
@@ -1055,21 +1445,55 @@ def compute_content_gap_dashboard(
     cov_rate = round((total_mat / tot_all) * 100, 1) if tot_all > 0 else 100.0
     crit_count = sum(1 for t in topic_reports if t.status == "critical")
 
+    unit_metrics, synthesized_issues, has_real_data = (
+        content_gap_synthesis.build_unit_metrics_and_issues(
+            db,
+            class_id=class_id,
+            course_name=cls_name,
+            chat_turns=all_turns,
+            enrolled_count=enrolled_count,
+        )
+    )
+
     response = ContentGapDashboardResponse(
         class_id=class_id,
+        window_days=window_days,
         total_web_fallbacks=total_web,
         total_material_answers=total_mat,
         overall_coverage_rate=cov_rate,
         critical_topics_count=crit_count,
         total_students_enrolled=effective_enrolled,
         topics=topic_reports,
+        unit_metrics=unit_metrics,
+        issues=synthesized_issues,
+        has_real_data=has_real_data,
         last_updated_at=now,
     )
 
-    _DASHBOARD_CACHE[class_id] = (now, response)
+    _DASHBOARD_CACHE[cache_key] = (now, response)
+    _DASHBOARD_CACHE_FINGERPRINTS[cache_key] = fingerprint
+    _write_db_cache(db, class_id, window_days, fingerprint, response, now)
     return response
 
 
-def clear_dashboard_cache(class_id: uuid.UUID) -> None:
-    """Invalidate cached dashboard data for this class."""
-    _DASHBOARD_CACHE.pop(class_id, None)
+def clear_dashboard_cache(class_id: uuid.UUID, db: Session | None = None) -> None:
+    """Invalidate cached dashboard data for all windows of this class (L1 + optional L2 DB)."""
+    for key in [
+        k for k in _DASHBOARD_CACHE if k == class_id or (isinstance(k, tuple) and k[0] == class_id)
+    ]:
+        _DASHBOARD_CACHE.pop(key, None)
+    for key in [
+        k
+        for k in _DASHBOARD_CACHE_FINGERPRINTS
+        if k == class_id or (isinstance(k, tuple) and k[0] == class_id)
+    ]:
+        _DASHBOARD_CACHE_FINGERPRINTS.pop(key, None)
+    if db is not None:
+        try:
+            with db.begin_nested():
+                db.query(ContentGapDashboardCache).filter(
+                    ContentGapDashboardCache.class_id == class_id
+                ).delete(synchronize_session=False)
+            db.commit()
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("Content gap L2 DB cache delete skipped: %s", exc)

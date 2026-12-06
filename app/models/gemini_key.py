@@ -5,8 +5,18 @@ from __future__ import annotations
 import uuid
 from datetime import datetime
 
-from sqlalchemy import JSON, DateTime, Integer, String, Text, Uuid, func
-from sqlalchemy.orm import Mapped, mapped_column
+from sqlalchemy import (
+    JSON,
+    DateTime,
+    ForeignKey,
+    Integer,
+    String,
+    Text,
+    UniqueConstraint,
+    Uuid,
+    func,
+)
+from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.core.database import Base
 
@@ -56,3 +66,44 @@ class GeminiApiKey(Base):
         server_default=func.now(),
         onupdate=func.now(),
     )
+    model_cooldowns: Mapped[list[GeminiKeyModelCooldown]] = relationship(
+        back_populates="key",
+        cascade="all, delete-orphan",
+    )
+
+
+class GeminiKeyModelCooldown(Base):
+    """Per-key, per-model, per-limit-type cooldown state for Gemini quotas."""
+
+    __tablename__ = "gemini_key_model_cooldown"
+    __table_args__ = (
+        UniqueConstraint(
+            "key_id",
+            "model_id",
+            "limit_type",
+            name="uq_gemini_key_model_cooldown_key_model_limit",
+        ),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    key_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid,
+        ForeignKey("gemini_api_key.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    model_id: Mapped[str] = mapped_column(String(120), nullable=False, index=True)
+    limit_type: Mapped[str] = mapped_column(String(40), nullable=False)
+    cooldown_until: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    last_error: Mapped[str] = mapped_column(Text, nullable=False, default="")
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+        onupdate=func.now(),
+    )
+
+    key: Mapped[GeminiApiKey] = relationship(back_populates="model_cooldowns")

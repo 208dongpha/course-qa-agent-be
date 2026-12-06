@@ -56,10 +56,23 @@ def _load_model() -> tuple[Any, Any, Any]:
         return _loaded_model
 
 
+def is_ready() -> bool:
+    """True once the Cross Encoder is loaded in this process.
+
+    Callers that must not pay a cold model load inside a request budget check
+    this first and degrade instead of blocking.
+    """
+
+    return _loaded_model is not None
+
+
 def warm_up() -> None:
     """Load the Cross Encoder ahead of the first request."""
     import sys
     if "pytest" in sys.modules:
+        return
+    if not settings.reranker_enabled:
+        logger.info("Cross Encoder disabled (RERANKER_ENABLED=false); skipping warm-up.")
         return
 
     try:
@@ -110,10 +123,16 @@ def rerank_all(
     question: str,
     chunks: list[ScoredChunk],
 ) -> list[ScoredChunk]:
-    """Return all candidate chunks ranked and calibrated by Cross Encoder."""
+    """Return all candidate chunks ranked and calibrated by Cross Encoder.
+
+    When ``RERANKER_ENABLED`` is false the Cross Encoder is skipped entirely and
+    the candidates keep their vector-store order and cosine scores (AI-162).
+    """
 
     if not chunks:
         return []
+    if not settings.reranker_enabled:
+        return list(chunks)
 
     for chunk in chunks:
         if isinstance(chunk.metadata, dict):
@@ -145,6 +164,7 @@ def rerank_all(
             content=chunk.content,
             score=_sigmoid(logit),
             metadata=chunk.metadata,
+            score_kind="rerank",
         )
         for chunk, logit in ranked
     ]

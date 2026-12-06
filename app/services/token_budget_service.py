@@ -138,7 +138,9 @@ class GeminiTokenCounter:
                     raise
                 failed = self.resolved
                 if failed.key is not None:
-                    gemini_key_service.mark_key_failure(self.db, failed.key, exc)
+                    gemini_key_service.mark_key_failure(
+                        self.db, failed.key, exc, model=self.model
+                    )
                 if failed.key_id is None or not gemini_key_service.get_auto_switch(self.db):
                     raise
                 self.excluded.add(failed.key_id)

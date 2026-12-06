@@ -126,6 +126,7 @@ def _seed(db: Session) -> dict:
         creator_id=trainer.id,
         title="Auto-grade Quiz",
         passing_score=None,
+        passing_percentage=50.0,
         show_explanations=False,
         status="PUBLISHED",
     )
@@ -542,7 +543,7 @@ def test_student_class_quiz_list_summarizes_own_attempts(
     assert row["title"] == "Auto-grade Quiz"
     assert row["question_count"] == 3
     assert row["total_points"] == 6.0
-    assert row["passing_score"] == 3.0
+    assert row["passing_score"] == 3.0  # 50% of 6.0, as pinned by the _seed fixture
     assert row["attempt_count"] == 3
     assert row["submitted_count"] == 2
     assert row["has_in_progress"] is True

@@ -13,6 +13,7 @@ from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, field_validator
 from sqlalchemy.orm import Session
 
+from app.core import word_limit
 from app.core.deps import get_current_user, get_db
 from app.models.course import Class, ClassTrainer, Enrollment
 from app.models.document import Document
@@ -50,6 +51,7 @@ class ConfirmAnswerTicket(BaseModel):
     model_config = ConfigDict(extra="forbid")
     confirmed: StrictBool
     details: str | None = Field(default=None, max_length=10000)
+    category: str | None = Field(default=None, max_length=100)
 
     @field_validator("confirmed")
     @classmethod
@@ -61,20 +63,31 @@ class ConfirmAnswerTicket(BaseModel):
 
 @router.post("/messages/{message_id}/ticket", response_model=TicketRead, status_code=201)
 def confirm_answer_ticket(
-    message_id: uuid.UUID, payload: ConfirmAnswerTicket, response: Response,
-    current_user: User = Depends(get_current_user), db: Session = Depends(get_db),
+    message_id: uuid.UUID,
+    payload: ConfirmAnswerTicket,
+    response: Response,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
 ) -> Ticket:
     from app.services.answer_feedback_service import create_answer_ticket
 
-    ticket, created = create_answer_ticket(db, current_user, message_id, (payload.details or "").strip() or None)
+    ticket, created = create_answer_ticket(
+        db,
+        current_user,
+        message_id,
+        (payload.details or "").strip() or None,
+        category=payload.category,
+    )
     response.status_code = 201 if created else 200
     return ticket
 
 
 @router.put("/messages/{message_id}/feedback", response_model=AnswerFeedback)
 def update_answer_feedback(
-    message_id: uuid.UUID, payload: AnswerFeedback,
-    current_user: User = Depends(get_current_user), db: Session = Depends(get_db),
+    message_id: uuid.UUID,
+    payload: AnswerFeedback,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
 ) -> AnswerFeedback:
     from app.services.answer_feedback_service import owned_answer
 
@@ -260,11 +273,14 @@ def get_chat_quota(
     """Return today's remaining questions without spending one."""
 
     status = quota_service.get_status(db, current_user)
+    minimum, maximum = word_limit.word_limits()
     return ChatQuotaResponse(
         limit=status.limit,
         used=status.used,
         remaining=status.remaining,
         resets_at=status.resets_at,
+        min_words=minimum,
+        max_words=maximum,
     )
 
 

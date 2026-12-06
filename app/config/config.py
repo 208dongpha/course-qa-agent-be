@@ -27,6 +27,11 @@ class Settings(BaseSettings):
         content_gap_search_count: Minimum searches needed to flag a content gap.
         content_gap_student_percentage: Percentage of students querying before gap is flagged.
         content_gap_window_days: Time window in days for content gap analysis.
+        content_gap_digest_window_days: Window length for the weekly digest (AI-196).
+        content_gap_digest_interval_seconds: How often the scheduled digest pass runs.
+        content_gap_digest_scheduler_enabled: Whether the in-process digest loop runs.
+        question_min_words: Fewest words a student question may contain (AI-141).
+        question_max_words: Most words a student question may contain (AI-141).
         embedding_model: Model identifier for dense embeddings.
         embedding_device: Hardware accelerator device for embeddings ('cpu', 'cuda', or None for auto).
         llm_model: Model identifier for Google Gemini generative AI.
@@ -35,9 +40,8 @@ class Settings(BaseSettings):
         vlm_temperature: Temperature setting for VLM responses.
         google_api_key: Secret API key for Google Gemini model access.
         decision_provider: Provider used for the class scope verdict (gemini).
-        decision_model: Model used for class scope verdicts.
-        decision_fallback_model: Model tried once when the primary decision model fails.
-        decision_cooldown_seconds: How long a failing primary decision model is skipped.
+        decision_model: Decisions API model for class scope and optional rerank gating.
+        scope_query_model: Generative model used to create English retrieval and web queries.
         decision_key_attempts: How many admin-managed keys one decision attempt may try.
         decision_confidence_threshold: Minimum confidence before a scope verdict blocks a turn.
         jwt_secret: HS256 signing key for DB-backed login tokens (dev default, override in prod).
@@ -93,6 +97,30 @@ class Settings(BaseSettings):
     content_gap_search_count: ClassVar[int] = 3
     content_gap_student_percentage: ClassVar[float] = 0.10
     content_gap_window_days: ClassVar[int] = 30
+    # AI-196: the weekly digest is a separate, shorter window than the 30-day
+    # dashboard. Configurable so a course that runs on 2-week blocks can widen it.
+    content_gap_digest_window_days: int = Field(
+        default=7, ge=1, le=90, validation_alias="CONTENT_GAP_DIGEST_WINDOW_DAYS"
+    )
+    # How often the scheduled digest pass runs. The digest itself is idempotent
+    # per window, so a frequent check only costs one cheap query when nothing is due.
+    content_gap_digest_interval_seconds: int = Field(
+        default=3600, ge=60, le=86400, validation_alias="CONTENT_GAP_DIGEST_INTERVAL_SECONDS"
+    )
+    # The loop is on by default; set false to rely on the on-demand endpoint only.
+    content_gap_digest_scheduler_enabled: bool = Field(
+        default=True, validation_alias="CONTENT_GAP_DIGEST_SCHEDULER_ENABLED"
+    )
+    # AI-141: a one-word question cannot be answered usefully and a whole
+    # assignment pasted in cannot be answered at all, so the student question is
+    # bounded by words (not characters) on both ends. The composer reads the same
+    # two numbers from GET /api/chat/quota, so its hint and the 422 always agree.
+    question_min_words: int = Field(
+        default=3, ge=1, le=100, validation_alias="QUESTION_MIN_WORDS"
+    )
+    question_max_words: int = Field(
+        default=200, ge=10, le=2000, validation_alias="QUESTION_MAX_WORDS"
+    )
 
     # Model configuration
     embedding_model: str = Field(default="gemini-embedding-2", validation_alias="EMBEDDING_MODEL")
@@ -100,6 +128,43 @@ class Settings(BaseSettings):
     reranker_model: str = Field(
         default="cross-encoder/mmarco-mMiniLMv2-L12-H384-v1",
         validation_alias="RERANKER_MODEL",
+    )
+    # AI-162: measured on the AI-161 eval set. The Cross Encoder is what lifts
+    # MRR and separates in-scope from off-topic questions, so it stays on by
+    # default; set RERANKER_ENABLED=false to fall back to raw vector order.
+    # See docs/design/ai-162-reranker-default-decision.md.
+    reranker_enabled: bool = Field(default=True, validation_alias="RERANKER_ENABLED")
+    hybrid_search_enabled: bool = Field(
+        default=True, validation_alias="HYBRID_SEARCH_ENABLED"
+    )
+    # AI-168: a fetched web page must clear this Cross Encoder relevance score
+    # against the question before it may reach the answer. Pages below it are
+    # dropped and the drop is logged, so an off-topic result cannot become a
+    # citation. Set WEB_RELEVANCE_THRESHOLD=0 to keep every fetched page.
+    # Measured on 24 real SerpApi results: 0.35 dropped 4 on-topic pages (17%)
+    # while catching no off-topic page; 0.10 keeps 21/24. The model scores
+    # lexical overlap, so a short question or a differently-worded title
+    # scores low even when the page answers it. See
+    # docs/design/ai-168-web-result-relevance-filter.md.
+    web_relevance_threshold: float = Field(
+        default=0.10, validation_alias="WEB_RELEVANCE_THRESHOLD"
+    )
+    # AI-168: the Cross Encoder cannot tell "con trỏ" (C++) from "con trỏ chuột"
+    # because it scores lexical overlap. A single LLM call judges every
+    # candidate page by meaning instead, and its verdict is authoritative.
+    # Set WEB_RELEVANCE_JUDGE_ENABLED=false to fall back to the Cross Encoder.
+    web_relevance_judge_enabled: bool = Field(
+        default=True, validation_alias="WEB_RELEVANCE_JUDGE_ENABLED"
+    )
+    web_relevance_judge_model: str = Field(
+        default="models/gemini-3.5-flash-lite",
+        validation_alias="WEB_RELEVANCE_JUDGE_MODEL",
+    )
+    web_relevance_judge_timeout_seconds: float = Field(
+        default=8.0,
+        ge=1.0,
+        le=30.0,
+        validation_alias="WEB_RELEVANCE_JUDGE_TIMEOUT_SECONDS",
     )
 
     llm_model: ClassVar[str] = "models/gemini-3.5-flash-lite"
@@ -119,14 +184,18 @@ class Settings(BaseSettings):
         validation_alias="GEMINI_KEY_ENCRYPTION_KEY",
     )
     tavily_api_key: str | None = Field(default=None, validation_alias="TAVILY_API_KEY")
-    # Scope verdicts use Gemini through the Google GenAI SDK.
+    # Scope verdicts and query expansion use separate Gemini models.
     decision_provider: Literal["gemini"] = Field(
         default="gemini",
         validation_alias="DECISION_PROVIDER",
     )
     decision_model: str = Field(
-        default="models/gemini-3.5-flash-lite",
+        default="gemini-decision-1",
         validation_alias="DECISION_MODEL",
+    )
+    scope_query_model: str = Field(
+        default="models/gemini-3.5-flash-lite",
+        validation_alias="SCOPE_QUERY_MODEL",
     )
     decision_confidence_threshold: float = Field(
         default=0.8,
@@ -140,49 +209,22 @@ class Settings(BaseSettings):
         le=60.0,
         validation_alias="DECISION_TIMEOUT_SECONDS",
     )
-    # A transient Gemini 503/504 used to make the gate fail open for the whole
-    # turn. A different lite model is tried within the same gate budget, and the
-    # failing primary model is skipped for a short cooldown so later turns do
-    # not pay the same timeout again.
-    decision_fallback_enabled: bool = Field(
-        default=True,
-        validation_alias="DECISION_FALLBACK_ENABLED",
-    )
-    decision_fallback_model: str = Field(
-        default="models/gemini-flash-lite-latest",
-        validation_alias="DECISION_FALLBACK_MODEL",
-    )
-    decision_fallback_timeout_seconds: float = Field(
-        default=6.0,
-        ge=1.0,
-        le=60.0,
-        validation_alias="DECISION_FALLBACK_TIMEOUT_SECONDS",
-    )
-    decision_cooldown_seconds: float = Field(
-        default=60.0,
-        ge=0.0,
-        le=600.0,
-        validation_alias="DECISION_COOLDOWN_SECONDS",
-    )
-    # How many admin-managed keys one attempt may try before the gate falls back
-    # to the fallback model (or fails open). 1 disables key rotation.
+    # How many admin-managed keys one scope request may try before failing open.
     decision_key_attempts: int = Field(
         default=3,
         ge=1,
         le=10,
         validation_alias="DECISION_KEY_ATTEMPTS",
     )
-    decision_connect_timeout_seconds: float = Field(
-        default=3.0,
-        ge=1.0,
-        le=30.0,
-        validation_alias="DECISION_CONNECT_TIMEOUT_SECONDS",
+    rerank_decision_enabled: bool = Field(default=False, validation_alias="RERANK_DECISION_ENABLED")
+    rerank_decision_top_k: int = Field(
+        default=3, ge=1, le=10, validation_alias="RERANK_DECISION_TOP_K"
     )
-    decision_max_output_tokens: int = Field(
-        default=200,
-        ge=16,
-        le=2000,
-        validation_alias="DECISION_MAX_OUTPUT_TOKENS",
+    rerank_decision_reject_threshold: float = Field(
+        default=0.10, ge=0.0, le=0.5, validation_alias="RERANK_DECISION_REJECT_THRESHOLD"
+    )
+    rerank_decision_timeout_seconds: float = Field(
+        default=2.0, gt=0.0, le=10.0, validation_alias="RERANK_DECISION_TIMEOUT_SECONDS"
     )
     serpapi_api_key: str | None = Field(default=None, validation_alias="SERPAPI_API_KEY")
     serpapi_timeout_seconds: float = Field(
@@ -256,8 +298,13 @@ class Settings(BaseSettings):
         return self.email_rate_limit_per_minute
 
     # Chunking and retrieval configuration
+    chunking_strategy: Literal["legacy", "auto"] = Field(
+        default="auto",
+        validation_alias="CHUNKING_STRATEGY",
+    )
     chunk_size: int = Field(default=800, validation_alias="CHUNK_SIZE")
     chunk_overlap: int = Field(default=120, validation_alias="CHUNK_OVERLAP")
+    min_chunk_size: int = Field(default=250, ge=0, validation_alias="MIN_CHUNK_SIZE")
     separators: list[str] = Field(
         default=["\n\n", "\n", ". ", "? ", "! ", "; ", " ", ""],
         validation_alias="SEPARATORS",
@@ -327,6 +374,20 @@ class Settings(BaseSettings):
     chat_fallback_model: str = Field(
         default="models/gemini-3.5-flash-lite",
         validation_alias="CHAT_FALLBACK_MODEL",
+    )
+    # AI-186: bounded retries for transient provider errors (429/500/503).
+    # Attempts include the first try; the wait cap bounds total backoff sleep.
+    llm_retry_max_attempts: int = Field(
+        default=3, ge=1, le=6, validation_alias="LLM_RETRY_MAX_ATTEMPTS"
+    )
+    llm_retry_base_seconds: float = Field(
+        default=0.5, ge=0.05, le=5.0, validation_alias="LLM_RETRY_BASE_SECONDS"
+    )
+    llm_retry_max_delay_seconds: float = Field(
+        default=4.0, ge=0.1, le=30.0, validation_alias="LLM_RETRY_MAX_DELAY_SECONDS"
+    )
+    llm_retry_max_wait_seconds: float = Field(
+        default=8.0, ge=0.0, le=60.0, validation_alias="LLM_RETRY_MAX_WAIT_SECONDS"
     )
     # Follow-up rewriting has a larger budget than the one-token scope verdict:
     # a timed-out rewrite degrades an internet search into a bare fragment.

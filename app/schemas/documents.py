@@ -57,6 +57,7 @@ class DocumentUploadResult(BaseModel):
     """One result per file in a multi-file upload (AC-04)."""
 
     file_name: str
+    duplicate: bool = False
     document: DocumentRead | None = None
     error: str | None = None
     warning: str | None = None
